@@ -1,0 +1,272 @@
+/// Conformance tests for `SchemaType`, `DynamicValue`, `encode_with_schema`, `decode_with_schema`,
+/// `DecodeLimits` (`max_zsts`, `max_depth`, `max_input_len`, `max_len`), and exact byte-for-byte
+/// `postcard-schema` v3 (`FNV-1a-128 + fold + fmix64`) and legacy v2 (`FNV-1a-64`) key hashing.
+///
+/// Ports pinned vectors from `postcard-schema/src/key/hash/tests.rs` and `postcard-dyn/src/{ser,de}.rs`.
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// Pinned `postcard-schema` v3 key hash vectors (byte-for-byte exact!)
+// ---------------------------------------------------------------------------
+
+test "schema: published FNV-1a-128 vectors and postcard-schema v3 pinned keys" {
+    // Published FNV-1a-128 test vectors (`postcard-schema/src/key/hash/tests.rs::fnv1a_128_vectors`)
+    assert fnv1a_128(b"") == U128.from_halves(0x6c62_272e_07bb_0142u64, 0x62b8_2175_6295_c58du64)
+    assert fnv1a_128(b"a") == U128.from_halves(0xd228_cb69_6f1a_8cafu64, 0x7891_2b70_4e4a_8964u64)
+    assert fnv1a_128(b"foobar") == U128.from_halves(0x343e_1662_793c_64bfu64, 0x6f0d_3597_ba44_6f18u64)
+
+    // Pinned vector 1: `struct Ping { seq: u32, data: Vec<u8> }` at path `"ping"`
+    let ping_schema: SchemaType = SchemaType.struct_type("Ping", [
+        SchemaField.new("seq", .U32),
+        SchemaField.new("data", SchemaType.seq(.U8)),
+    ])
+    let ping_items: Vec<SchemaKeyItem> = [.Str("ping"), .Schema(ping_schema.clone())]
+    let ping_key: [u8; 8] = compute_schema_key_v3(SchemaHashOptions.default(), ping_items.view_of())
+    assert ping_key == [0x94u8, 0xa1u8, 0x8bu8, 0x70u8, 0xc2u8, 0xaau8, 0x4bu8, 0x3fu8]
+    assert compute_schema_hash_with_path("ping", ping_schema) == std.bytes.load_u64_le(ping_key, 0u64)
+
+    // Pinned vector 2: `enum Cmd { Stop, Go(u8) }` at path `"cmd"`
+    let cmd_schema: SchemaType = SchemaType.enum_type("Cmd", [
+        SchemaVariant.unit("Stop"),
+        SchemaVariant.newtype("Go", .U8),
+    ])
+    let cmd_items: Vec<SchemaKeyItem> = [.Str("cmd"), .Schema(cmd_schema)]
+    let cmd_key: [u8; 8] = compute_schema_key_v3(SchemaHashOptions.default(), cmd_items.view_of())
+    assert cmd_key == [0x22u8, 0x11u8, 0xadu8, 0x35u8, 0x85u8, 0x38u8, 0xebu8, 0x76u8]
+
+    // Pinned vector 3: `BTreeMap<String, u8>` with `names: false, max_len: true`
+    let map_schema: SchemaType = SchemaType.map(SchemaType.str_type(), .U8)
+    let map_items: Vec<SchemaKeyItem> = [.Schema(map_schema)]
+    let map_opt: SchemaHashOptions = SchemaHashOptions { names: false, max_len: true }
+    let map_key: [u8; 8] = compute_schema_key_v3(map_opt, map_items.view_of())
+    assert map_key == [0xc1u8, 0x19u8, 0xb9u8, 0x32u8, 0x34u8, 0x91u8, 0xd6u8, 0xa0u8]
+
+    // Pinned vector 4: RPC method `("get_temperature_value", Read { channel: u8 }, Vec<MaxLenString<16>>)`
+    let read_schema: SchemaType = SchemaType.struct_type("Read", [SchemaField.new("channel", .U8)])
+    let resp_schema: SchemaType = SchemaType.seq(SchemaType.str_max(16u64))
+    let method_items: Vec<SchemaKeyItem> = [
+        .Str("get_temperature_value"),
+        .Schema(read_schema),
+        .Schema(resp_schema),
+    ]
+    let method_opt: SchemaHashOptions = SchemaHashOptions { names: true, max_len: true }
+    let method_key: [u8; 8] = compute_schema_key_v3(method_opt, method_items.view_of())
+    assert method_key == [0x90u8, 0x13u8, 0x41u8, 0xccu8, 0x15u8, 0xdfu8, 0xa3u8, 0xcbu8]
+}
+
+test "schema: v3 structural equivalences, distinctions, options, and legacy v2 keys" {
+    // Newtype struct == inner type
+    assert compute_schema_hash(SchemaType.newtype_struct("Meters", .U32)) == compute_schema_hash(.U32)
+    // Unit struct == Unit
+    assert compute_schema_hash(SchemaType.unit_struct("Empty")) == compute_schema_hash(.Unit)
+    // Tuple struct == Tuple
+    assert compute_schema_hash(SchemaType.tuple_struct("Pair", [.U8, .I16]))
+        == compute_schema_hash(SchemaType.tuple([.U8, .I16]))
+    // Bytes == Seq<u8> (in default options ignoring max_len)
+    assert compute_schema_hash(SchemaType.seq(.U8)) == compute_schema_hash(SchemaType.bytes_max(16u64))
+    // Map<u8, u16> == Seq<(u8, u16)>
+    assert compute_schema_hash(SchemaType.map(.U8, .U16))
+        == compute_schema_hash(SchemaType.seq(SchemaType.tuple([.U8, .U16])))
+
+    // Type name does NOT change v3 key, while field names DO when `names: true`
+    let s_named_a: SchemaType = SchemaType.struct_type("First", [
+        SchemaField.new("a", .U8),
+        SchemaField.new("b", .I16),
+    ])
+    let s_named_b: SchemaType = SchemaType.struct_type("Second", [
+        SchemaField.new("a", .U8),
+        SchemaField.new("b", .I16),
+    ])
+    let s_renamed: SchemaType = SchemaType.struct_type("First", [
+        SchemaField.new("x", .U8),
+        SchemaField.new("y", .I16),
+    ])
+    assert compute_schema_hash(s_named_a) == compute_schema_hash(s_named_b)
+    assert compute_schema_hash(s_named_a) != compute_schema_hash(s_renamed)
+
+    // With `names: false`, renamed fields and tuples have the same key
+    let no_names: SchemaHashOptions = SchemaHashOptions { names: false, max_len: false }
+    let i_a: Vec<SchemaKeyItem> = [.Schema(s_named_a.clone())]
+    let i_r: Vec<SchemaKeyItem> = [.Schema(move s_renamed)]
+    let i_t: Vec<SchemaKeyItem> = [.Schema(SchemaType.tuple([.U8, .I16]))]
+    assert compute_schema_key_v3(no_names, i_a.view_of()) == compute_schema_key_v3(no_names, i_r.view_of())
+    assert compute_schema_key_v3(no_names, i_a.view_of()) == compute_schema_key_v3(no_names, i_t.view_of())
+
+    // `max_len` option distinguishes bounded vs unbounded strings
+    let with_ml: SchemaHashOptions = SchemaHashOptions { names: true, max_len: true }
+    let s8: Vec<SchemaKeyItem> = [.Schema(SchemaType.str_max(8u64))]
+    let s9: Vec<SchemaKeyItem> = [.Schema(SchemaType.str_max(9u64))]
+    let su: Vec<SchemaKeyItem> = [.Schema(SchemaType.str_type())]
+    assert compute_schema_hash(SchemaType.str_max(8u64)) == compute_schema_hash(SchemaType.str_type())
+    assert compute_schema_key_v3(with_ml, s8.view_of()) != compute_schema_key_v3(with_ml, su.view_of())
+    assert compute_schema_key_v3(with_ml, s8.view_of()) != compute_schema_key_v3(with_ml, s9.view_of())
+
+    // Distinct types produce distinct hashes
+    assert compute_schema_hash(.U16) != compute_schema_hash(.U32)
+    assert compute_schema_hash(SchemaType.str_type()) != compute_schema_hash(SchemaType.bytes_type())
+
+    // Legacy v2 FNV-1a-64: V02 distinguishes ByteArray vs Seq<u8>, NgV04 merges them
+    let h_ba_v02: u64 = compute_schema_hash_fnv1a64(SchemaType.bytes_type())
+    let h_seq_v02: u64 = compute_schema_hash_fnv1a64(SchemaType.seq(.U8))
+    assert h_ba_v02 != h_seq_v02
+    let k_ba_ng: [u8; 8] = compute_schema_key_v2(.PostcardSchemaNgV04, SchemaHashOptions.default(), [.Schema(SchemaType.bytes_type())])
+    let k_seq_ng: [u8; 8] = compute_schema_key_v2(.PostcardSchemaNgV04, SchemaHashOptions.default(), [.Schema(SchemaType.seq(.U8))])
+    assert k_ba_ng == k_seq_ng
+}
+
+// ---------------------------------------------------------------------------
+// Schema-driven `encode_with_schema` & `decode_with_schema` (`postcard-dyn` vectors)
+// ---------------------------------------------------------------------------
+
+test "schema: dynamic encode/decode all primitives, structs, enums, tuples, seqs, and maps" {
+    // Integers (`postcard-dyn/src/ser.rs::ints`)
+    assert std.bytes.eq(encode_with_schema(.U8, .U8(45u8))?.view_of(), b"\x2D")
+    assert std.bytes.eq(encode_with_schema(.I8, .I8(-45i8))?.view_of(), b"\xD3")
+    assert std.bytes.eq(encode_with_schema(.I16, .I16(-45i16))?.view_of(), b"\x59")
+    assert std.bytes.eq(encode_with_schema(.I128, .I128(I128.from_i64(-45i64)))?.view_of(), b"\x59")
+    assert std.bytes.eq(encode_with_schema(.U16, .U16(128u16))?.view_of(), b"\x80\x01")
+    assert std.bytes.eq(encode_with_schema(.I16, .I16(-65i16))?.view_of(), b"\x81\x01")
+
+    // Char (`é` = U+00E9 -> [2, 0xC3, 0xA9])
+    let char_wire: Vec<u8> = encode_with_schema(.Char, .Char(0xE9u32))?
+    assert std.bytes.eq(char_wire.view_of(), b"\x02\xC3\xA9")
+    assert decode_with_schema(.Char, char_wire.view_of())? == .Char(0xE9u32)
+
+    // Option<Unit> preserves Some(()) vs None (lossless — unlike serde_json null coalescing!)
+    let opt_unit_schema: SchemaType = SchemaType.option(.Unit)
+    let w_none: Vec<u8> = encode_with_schema(opt_unit_schema, DynamicValue.opt_none())?
+    let w_some: Vec<u8> = encode_with_schema(opt_unit_schema, DynamicValue.opt_some(.Unit))?
+    assert std.bytes.eq(w_none.view_of(), b"\x00")
+    assert std.bytes.eq(w_some.view_of(), b"\x01")
+    assert decode_with_schema(opt_unit_schema, w_none.view_of())? == .OptNone
+    assert decode_with_schema(opt_unit_schema, w_some.view_of())? == DynamicValue.opt_some(.Unit)
+
+    // `Struct1 { x: bool, y: u16, z: f64 }` (`postcard-dyn` smoke vector!)
+    let struct1_schema: SchemaType = SchemaType.struct_type("Struct1", [
+        SchemaField.new("x", .Bool),
+        SchemaField.new("y", .U16),
+        SchemaField.new("z", .F64),
+    ])
+    // Note: pass fields out of order to verify name-based matching in schema order!
+    let struct1_val: DynamicValue = .Struct([
+        DynamicField.new("z", .F64(4.0)),
+        DynamicField.new("x", .Bool(false)),
+        DynamicField.new("y", .U16(1000u16)),
+    ])
+    let s1_wire: Vec<u8> = encode_with_schema(struct1_schema, struct1_val)?
+    assert std.bytes.eq(s1_wire.view_of(), b"\x00\xE8\x07\x00\x00\x00\x00\x00\x00\x10\x40")
+    let s1_dec: DynamicValue = decode_with_schema(struct1_schema, s1_wire.view_of())?
+    assert s1_dec == .Struct([
+        DynamicField.new("x", .Bool(false)),
+        DynamicField.new("y", .U16(1000u16)),
+        DynamicField.new("z", .F64(4.0)),
+    ])
+
+    // `Enum1` (`postcard-dyn/src/de.rs::smoke` — all 6 variants: Unit, Newtype, Seq, Struct, Tuple, StructVariant)
+    let enum1_schema: SchemaType = SchemaType.enum_type("Enum1", [
+        SchemaVariant.unit("Alpha"),
+        SchemaVariant.newtype("Beta", .U8),
+        SchemaVariant.newtype("Gamma", SchemaType.seq(.U8)),
+        SchemaVariant.newtype("Delta", move struct1_schema),
+        SchemaVariant.tuple("Epsilon", [.U8, .Bool]),
+        SchemaVariant.struct_variant("Zeta", [
+            SchemaField.new("a", .U8),
+            SchemaField.new("b", .Bool),
+        ]),
+    ])
+
+    let e0: DynamicValue = DynamicValue.enum_unit("Alpha")
+    assert std.bytes.eq(encode_with_schema(enum1_schema, e0)?.view_of(), b"\x00")
+    assert decode_with_schema(enum1_schema, b"\x00")? == e0
+
+    let e1: DynamicValue = DynamicValue.enum_newtype("Beta", .U8(4u8))
+    assert std.bytes.eq(encode_with_schema(enum1_schema, e1)?.view_of(), b"\x01\x04")
+    assert decode_with_schema(enum1_schema, b"\x01\x04")? == e1
+
+    let e2: DynamicValue = DynamicValue.enum_newtype("Gamma", .Seq([.U8(1u8), .U8(2u8), .U8(3u8)]))
+    assert std.bytes.eq(encode_with_schema(enum1_schema, e2)?.view_of(), b"\x02\x03\x01\x02\x03")
+    assert decode_with_schema(enum1_schema, b"\x02\x03\x01\x02\x03")? == e2
+
+    let e3: DynamicValue = DynamicValue.enum_newtype("Delta", move s1_dec)
+    let e3_wire: Vec<u8> = encode_with_schema(enum1_schema, e3)?
+    assert std.bytes.eq(e3_wire.view_of(), b"\x03\x00\xE8\x07\x00\x00\x00\x00\x00\x00\x10\x40")
+    assert decode_with_schema(enum1_schema, e3_wire.view_of())? == e3
+
+    let e4: DynamicValue = DynamicValue.enum_tuple("Epsilon", [.U8(8u8), .Bool(false)])
+    assert std.bytes.eq(encode_with_schema(enum1_schema, e4)?.view_of(), b"\x04\x08\x00")
+    assert decode_with_schema(enum1_schema, b"\x04\x08\x00")? == e4
+
+    let e5: DynamicValue = DynamicValue.enum_struct("Zeta", [
+        DynamicField.new("a", .U8(9u8)),
+        DynamicField.new("b", .Bool(true)),
+    ])
+    assert std.bytes.eq(encode_with_schema(enum1_schema, e5)?.view_of(), b"\x05\x09\x01")
+    assert decode_with_schema(enum1_schema, b"\x05\x09\x01")? == e5
+
+    // Maps with arbitrary keys (including non-string tuple keys `(u8, u8) -> u8`!)
+    let map_str_schema: SchemaType = SchemaType.map(SchemaType.str_type(), .I64)
+    let map_str_val: DynamicValue = .Map([DynamicEntry.new(.Str("bib"), .I64(-2i64))])
+    let mw: Vec<u8> = encode_with_schema(map_str_schema, map_str_val)?
+    assert std.bytes.eq(mw.view_of(), b"\x01\x03bib\x03")
+    assert decode_with_schema(map_str_schema, mw.view_of())? == map_str_val
+
+    let map_tup_schema: SchemaType = SchemaType.map(SchemaType.tuple([.U8, .U8]), .U16)
+    let map_tup_val: DynamicValue = .Map([DynamicEntry.new(.Tuple([.U8(1u8), .U8(2u8)]), .U16(300u16))])
+    let mtw: Vec<u8> = encode_with_schema(map_tup_schema, map_tup_val)?
+    assert std.bytes.eq(mtw.view_of(), b"\x01\x01\x02\xAC\x02")
+    assert decode_with_schema(map_tup_schema, mtw.view_of())? == map_tup_val
+
+    // Invalid discriminant (> u32 varint or out of range)
+    assert (try decode_with_schema(enum1_schema, b"\x81\x80\x80\x80\x80\x00\x04"))
+        == .Err(PostcardError.BadVarint { at: 4u64 })
+    assert (try decode_with_schema(enum1_schema, b"\x06"))
+        == .Err(PostcardError.InvalidVariant { index: 6u32 })
+}
+
+test "schema: DecodeLimits anti-OOM protection (max_zsts, max_depth, max_input_len, max_len)" {
+    // `max_zsts` default = 128 (`postcard-dyn/src/de.rs::max_zsts`)
+    let vec_unit: SchemaType = SchemaType.seq(.Unit)
+    let at_128: DynamicValue = decode_with_schema(vec_unit, b"\x80\x01")?
+    match at_128 {
+        .Seq(items) => assert items.len() == 128u64,
+        _ => assert false,
+    }
+    match try decode_with_schema(vec_unit, b"\x81\x01") {
+        .Err(PostcardError.LimitExceeded { .. }) => {},
+        _ => assert false,
+    }
+    // Huge ZST bomb `[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]` rejected safely with 0 OOM!
+    match try decode_with_schema(vec_unit, b"\xFF\xFF\xFF\xFF\x0F") {
+        .Err(PostcardError.LimitExceeded { .. }) => {},
+        _ => assert false,
+    }
+    // Cumulative across nested sequences (`Vec<Vec<()>>`: `[2, 64, 64]` ok, `[2, 64, 65]` fails!)
+    let nested_unit: SchemaType = SchemaType.seq(move vec_unit)
+    assert (try decode_with_schema(nested_unit, b"\x02\x40\x40")).is_ok()
+    match try decode_with_schema(nested_unit, b"\x02\x40\x41") {
+        .Err(PostcardError.LimitExceeded { .. }) => {},
+        _ => assert false,
+    }
+
+    // `max_depth` enforcement & sibling depth restoration (`postcard-dyn/src/de.rs::max_depth`)
+    let ty_128: SchemaType = .U8
+    for _ in 1u64..128u64 { ty_128 = SchemaType.newtype_struct("N", move ty_128) }
+    let ty_129: SchemaType = SchemaType.newtype_struct("N", ty_128.clone())
+    assert decode_with_schema(ty_128, b"\x2A")? == .U8(42u8)
+    match try decode_with_schema(ty_129, b"\x2A") {
+        .Err(PostcardError.LimitExceeded { .. }) => {},
+        _ => assert false,
+    }
+
+    // `max_len` enforcement on `Str`
+    let bounded_str: SchemaType = SchemaType.str_max(3u64)
+    assert decode_with_schema(bounded_str, b"\x03abc")? == .Str("abc")
+    match try decode_with_schema(bounded_str, b"\x04abcd") {
+        .Err(PostcardError.LimitExceeded { limit: 3u64, actual: 4u64 }) => {},
+        _ => assert false,
+    }
+    match try encode_with_schema(bounded_str, .Str("abcd")) {
+        .Err(PostcardError.LimitExceeded { limit: 3u64, actual: 4u64 }) => {},
+        _ => assert false,
+    }
+}

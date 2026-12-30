@@ -1,0 +1,714 @@
+/// Postcard wire-format primitive `Serializer`, zero-copy `Deserializer` cursor,
+/// anti-OOM `DecodeLimits`, zero-alloc `SizeCounter`, and fixed-width `fixint` helpers.
+///
+/// - `Serializer` appends directly into a pre-allocable `std.bytes.Bytes` buffer with 1-byte
+///   varint fast paths and zero temporary allocations.
+/// - `Deserializer` is `@derive(Copy)` over a borrowed `[u8]` slice (`pos: u64`), performing
+///   **zero heap allocations** on all primitive reads, `read_bytes`, `read_raw`, and `read_str_bytes`.
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// DecodeLimits — anti-OOM and nesting safety configuration
+// ---------------------------------------------------------------------------
+
+/// Configurable decoding limits preventing OOM / DoS from untrusted length prefixes,
+/// deep nesting, or zero-sized element bombs (matching `postcard-dyn` safety guarantees).
+@derive(Copy, Eq, Show)
+pub struct DecodeLimits {
+    /// Maximum length accepted by `read_bytes` / `read_str` (default 16 MiB).
+    pub max_bytes_len: u64 = 16_777_216u64
+    /// Maximum element count accepted by `read_seq_len` / `read_map_len` (default 1,048,576).
+    pub max_seq_len: u64 = 1_048_576u64
+    /// Maximum nesting depth for schema-driven dynamic codecs (default 128).
+    pub max_depth: u64 = 128u64
+    /// Maximum total zero-sized sequence elements across a dynamic message (default 128).
+    pub max_zsts: u64 = 128u64
+    /// Maximum input slice length for dynamic schema decoding (default 16 MiB).
+    pub max_input_len: u64 = 16_777_216u64
+}
+
+/// Default safety limits (`16 MiB` bytes/input, `1M` seq items, `128` depth, `128` ZSTs).
+@inline
+pub fn DecodeLimits.default() -> DecodeLimits {
+    DecodeLimits {
+        max_bytes_len: 16_777_216u64,
+        max_seq_len: 1_048_576u64,
+        max_depth: 128u64,
+        max_zsts: 128u64,
+        max_input_len: 16_777_216u64,
+    }
+}
+
+/// Unbounded limits (for trusted internal inputs only).
+@inline
+pub fn DecodeLimits.unbounded() -> DecodeLimits {
+    DecodeLimits {
+        max_bytes_len: std.u64.MAX,
+        max_seq_len: std.u64.MAX,
+        max_depth: std.u64.MAX,
+        max_zsts: std.u64.MAX,
+        max_input_len: std.u64.MAX,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serializer — direct-to-Bytes Postcard wire encoder
+// ---------------------------------------------------------------------------
+
+/// Postcard wire-format serializer backed by a reusable `std.bytes.Bytes` buffer.
+pub struct Serializer {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create an empty `Serializer` (allocates lazily on first write).
+@inline
+pub fn Serializer.new() -> Serializer {
+    Serializer { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `Serializer` with `cap` pre-allocated bytes.
+@inline
+pub fn Serializer.with_capacity(cap: u64) -> Serializer {
+    Serializer { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Current number of encoded bytes written.
+@inline
+pub fn Serializer.len(s: Serializer) -> u64 { s.buf.len() }
+
+/// True if no bytes have been written.
+@inline
+pub fn Serializer.is_empty(s: Serializer) -> bool { s.buf.is_empty() }
+
+/// Reserve capacity for at least `additional` more bytes.
+@inline
+pub fn Serializer.reserve(mut s: Serializer, additional: u64) {
+    s.buf.reserve(additional)
+}
+
+/// Clear encoded bytes while keeping the backing allocation for zero-alloc reuse.
+@inline
+pub fn Serializer.clear(mut s: Serializer) {
+    s.buf.clear()
+}
+
+/// Borrow the encoded wire bytes without copying.
+@inline
+pub fn Serializer.as_bytes(s: Serializer) -> [u8] {
+    s.buf.view_of()
+}
+
+/// Consume the serializer and return the encoded bytes as an owned `Vec<u8>` without copying.
+@inline
+pub fn Serializer.into_vec(move s: Serializer) -> Vec<u8> {
+    match move s {
+        Serializer { buf } => buf.into_vec(),
+    }
+}
+
+/// Consume the serializer and return its underlying `std.bytes.Bytes` without copying.
+@inline
+pub fn Serializer.into_bytes(move s: Serializer) -> std.bytes.Bytes {
+    match move s {
+        Serializer { buf } => buf,
+    }
+}
+
+// --- Postcard Wire Format primitive writers ---
+
+/// Write `()` (zero bytes on the wire).
+@inline(always)
+pub fn Serializer.write_unit(mut _s: Serializer) {}
+
+/// Write `bool`: `0x00` (`false`) or `0x01` (`true`).
+@inline(always)
+pub fn Serializer.write_bool(mut s: Serializer, v: bool) {
+    s.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Write `u8` as a single raw byte.
+@inline(always)
+pub fn Serializer.write_u8(mut s: Serializer, v: u8) {
+    s.buf.push_byte(v)
+}
+
+/// Write `i8` as a single two's-complement byte.
+@inline(always)
+pub fn Serializer.write_i8(mut s: Serializer, v: i8) {
+    s.buf.push_byte(v.to_u8())
+}
+
+/// Write `u16` as a canonical LEB128 varint (1..=3 bytes).
+@inline(always)
+pub fn Serializer.write_u16(mut s: Serializer, v: u16) {
+    push_varint_u16(mut s.buf, v)
+}
+
+/// Write `u32` as a canonical LEB128 varint (1..=5 bytes).
+@inline(always)
+pub fn Serializer.write_u32(mut s: Serializer, v: u32) {
+    push_varint_u32(mut s.buf, v)
+}
+
+/// Write `u64` as a canonical LEB128 varint (1..=10 bytes).
+@inline(always)
+pub fn Serializer.write_u64(mut s: Serializer, v: u64) {
+    push_varint_u64(mut s.buf, v)
+}
+
+/// Write `U128` as a canonical LEB128 varint (1..=19 bytes).
+@inline(always)
+pub fn Serializer.write_u128(mut s: Serializer, v: U128) {
+    push_varint_u128(mut s.buf, v)
+}
+
+/// Write `i16` as a ZigZag-encoded LEB128 varint (1..=3 bytes).
+@inline(always)
+pub fn Serializer.write_i16(mut s: Serializer, v: i16) {
+    push_varint_i16(mut s.buf, v)
+}
+
+/// Write `i32` as a ZigZag-encoded LEB128 varint (1..=5 bytes).
+@inline(always)
+pub fn Serializer.write_i32(mut s: Serializer, v: i32) {
+    push_varint_i32(mut s.buf, v)
+}
+
+/// Write `i64` as a ZigZag-encoded LEB128 varint (1..=10 bytes).
+@inline(always)
+pub fn Serializer.write_i64(mut s: Serializer, v: i64) {
+    push_varint_i64(mut s.buf, v)
+}
+
+/// Write `I128` as a ZigZag-encoded LEB128 varint (1..=19 bytes).
+@inline(always)
+pub fn Serializer.write_i128(mut s: Serializer, v: I128) {
+    push_varint_i128(mut s.buf, v)
+}
+
+/// Write `f32` as 4 little-endian IEEE 754 bytes (`v.to_bits()`).
+@inline(always)
+pub fn Serializer.write_f32(mut s: Serializer, v: f32) {
+    s.buf.push_u32_le(v.to_bits())
+}
+
+/// Write `f64` as 8 little-endian IEEE 754 bytes (`v.to_bits()`).
+@inline(always)
+pub fn Serializer.write_f64(mut s: Serializer, v: f64) {
+    s.buf.push_u64_le(v.to_bits())
+}
+
+/// Write a Unicode scalar value (`u32`) per Postcard spec: varint UTF-8 byte length (`1..=4`)
+/// followed by the UTF-8 bytes. Fails `InvalidChar` for UTF-16 surrogates or `> U+10FFFF`.
+@inline
+pub fn Serializer.write_char(mut s: Serializer, codepoint: u32) fails { PostcardError } {
+    let tmp: [u8; 4] = [0u8; 4]
+    let width: u64 = try {
+        std.bytes.encode_utf8_at(mut tmp, 0u64, codepoint)?
+    } catch {
+        std.Malformed { .. } => fail PostcardError.InvalidChar { codepoint }
+    }
+    s.buf.push_byte(width.to_u8())
+    s.buf.push_bytes(tmp[0u64..width])
+}
+
+/// Write a UTF-8 `str`: varint byte length followed by the raw UTF-8 bytes.
+@inline
+pub fn Serializer.write_str(mut s: Serializer, v: str) {
+    let n: u64 = v.len()
+    push_varint_u64(mut s.buf, n)
+    if n > 0u64 {
+        s.buf.push_str(v)
+    }
+}
+
+/// Write a byte slice `[u8]`: varint length followed by the raw bytes.
+@inline
+pub fn Serializer.write_bytes(mut s: Serializer, v: [u8]) {
+    let n: u64 = v.len()
+    push_varint_u64(mut s.buf, n)
+    if n > 0u64 {
+        s.buf.push_bytes(v)
+    }
+}
+
+/// Write raw bytes without a length prefix (used for fixed-length arrays and raw framing).
+@inline
+pub fn Serializer.write_raw(mut s: Serializer, v: [u8]) {
+    if v.len() > 0u64 {
+        s.buf.push_bytes(v)
+    }
+}
+
+/// Write `Option.None` discriminant (`0x00`).
+@inline(always)
+pub fn Serializer.write_option_none(mut s: Serializer) {
+    s.buf.push_byte(0u8)
+}
+
+/// Write `Option.Some` discriminant (`0x01`), after which the caller writes the inner value.
+@inline(always)
+pub fn Serializer.write_option_some(mut s: Serializer) {
+    s.buf.push_byte(1u8)
+}
+
+/// Write a sequence length prefix as `varint(u64)`.
+@inline(always)
+pub fn Serializer.write_seq_len(mut s: Serializer, len: u64) {
+    push_varint_u64(mut s.buf, len)
+}
+
+/// Write a map entry count prefix as `varint(u64)`.
+@inline(always)
+pub fn Serializer.write_map_len(mut s: Serializer, len: u64) {
+    push_varint_u64(mut s.buf, len)
+}
+
+/// Write an enum variant discriminant as `varint(u32)`.
+@inline(always)
+pub fn Serializer.write_variant_index(mut s: Serializer, index: u32) {
+    push_varint_u32(mut s.buf, index)
+}
+
+// --- Fixed-width integer writers (`postcard::fixint::{le, be}` parity) ---
+
+@inline pub fn Serializer.write_u16_le(mut s: Serializer, v: u16) { s.buf.push_u16_le(v) }
+@inline pub fn Serializer.write_u32_le(mut s: Serializer, v: u32) { s.buf.push_u32_le(v) }
+@inline pub fn Serializer.write_u64_le(mut s: Serializer, v: u64) { s.buf.push_u64_le(v) }
+@inline pub fn Serializer.write_u128_le(mut s: Serializer, v: U128) {
+    s.buf.push_u64_le(v.lo)
+    s.buf.push_u64_le(v.hi)
+}
+@inline pub fn Serializer.write_i16_le(mut s: Serializer, v: i16) { s.buf.push_u16_le(v.to_u16()) }
+@inline pub fn Serializer.write_i32_le(mut s: Serializer, v: i32) { s.buf.push_u32_le(v.to_u32()) }
+@inline pub fn Serializer.write_i64_le(mut s: Serializer, v: i64) { s.buf.push_u64_le(v.to_u64()) }
+@inline pub fn Serializer.write_i128_le(mut s: Serializer, v: I128) {
+    s.buf.push_u64_le(v.lo)
+    s.buf.push_u64_le(v.hi)
+}
+
+@inline pub fn Serializer.write_u16_be(mut s: Serializer, v: u16) { s.buf.push_u16_be(v) }
+@inline pub fn Serializer.write_u32_be(mut s: Serializer, v: u32) { s.buf.push_u32_be(v) }
+@inline pub fn Serializer.write_u64_be(mut s: Serializer, v: u64) { s.buf.push_u64_be(v) }
+@inline pub fn Serializer.write_u128_be(mut s: Serializer, v: U128) {
+    s.buf.push_u64_be(v.hi)
+    s.buf.push_u64_be(v.lo)
+}
+@inline pub fn Serializer.write_i16_be(mut s: Serializer, v: i16) { s.buf.push_u16_be(v.to_u16()) }
+@inline pub fn Serializer.write_i32_be(mut s: Serializer, v: i32) { s.buf.push_u32_be(v.to_u32()) }
+@inline pub fn Serializer.write_i64_be(mut s: Serializer, v: i64) { s.buf.push_u64_be(v.to_u64()) }
+@inline pub fn Serializer.write_i128_be(mut s: Serializer, v: I128) {
+    s.buf.push_u64_be(v.hi)
+    s.buf.push_u64_be(v.lo)
+}
+
+// ---------------------------------------------------------------------------
+// SizeCounter — zero-alloc wire size estimator (`postcard::ser_flavors::Size`)
+// ---------------------------------------------------------------------------
+
+/// Allocation-free Postcard wire-size calculator.
+@derive(Copy, Eq, Show, Default)
+pub struct SizeCounter {
+    pub size: u64 = 0u64
+}
+
+@inline pub fn SizeCounter.new() -> SizeCounter { SizeCounter { size: 0u64 } }
+@inline pub fn SizeCounter.total(c: SizeCounter) -> u64 { c.size }
+@inline pub fn SizeCounter.add_bool(mut c: SizeCounter) { c.size += 1u64 }
+@inline pub fn SizeCounter.add_u8(mut c: SizeCounter) { c.size += 1u64 }
+@inline pub fn SizeCounter.add_i8(mut c: SizeCounter) { c.size += 1u64 }
+@inline pub fn SizeCounter.add_u16(mut c: SizeCounter, v: u16) { c.size += varint_len_u16(v) }
+@inline pub fn SizeCounter.add_u32(mut c: SizeCounter, v: u32) { c.size += varint_len_u32(v) }
+@inline pub fn SizeCounter.add_u64(mut c: SizeCounter, v: u64) { c.size += varint_len_u64(v) }
+@inline pub fn SizeCounter.add_u128(mut c: SizeCounter, v: U128) { c.size += varint_len_u128(v) }
+@inline pub fn SizeCounter.add_i16(mut c: SizeCounter, v: i16) { c.size += varint_len_i16(v) }
+@inline pub fn SizeCounter.add_i32(mut c: SizeCounter, v: i32) { c.size += varint_len_i32(v) }
+@inline pub fn SizeCounter.add_i64(mut c: SizeCounter, v: i64) { c.size += varint_len_i64(v) }
+@inline pub fn SizeCounter.add_i128(mut c: SizeCounter, v: I128) { c.size += varint_len_i128(v) }
+@inline pub fn SizeCounter.add_f32(mut c: SizeCounter) { c.size += 4u64 }
+@inline pub fn SizeCounter.add_f64(mut c: SizeCounter) { c.size += 8u64 }
+@inline pub fn SizeCounter.add_bytes_len(mut c: SizeCounter, n: u64) { c.size += varint_len_u64(n) + n }
+@inline pub fn SizeCounter.add_str(mut c: SizeCounter, s: str) { c.size += varint_len_u64(s.len()) + s.len() }
+@inline pub fn SizeCounter.add_seq_len(mut c: SizeCounter, n: u64) { c.size += varint_len_u64(n) }
+@inline pub fn SizeCounter.add_variant_index(mut c: SizeCounter, idx: u32) { c.size += varint_len_u32(idx) }
+
+// ---------------------------------------------------------------------------
+// Deserializer — zero-copy, Copy cursor over `[u8]`
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` Postcard wire-format cursor over a borrowed `[u8]` slice.
+///
+/// Copy a `Deserializer` value directly to bookmark or rewind a position with zero overhead.
+/// All primitive reads, `read_bytes`, `read_raw`, and `read_str_bytes` perform **0 heap allocations**.
+@derive(Copy)
+pub struct Deserializer {
+    priv data: [u8]
+    priv pos: u64
+    priv limits: DecodeLimits
+}
+
+/// Create a `Deserializer` positioned at byte `0` with default safety limits.
+@inline
+pub fn Deserializer.new(data: [u8]) -> Deserializer {
+    Deserializer { data, pos: 0u64, limits: DecodeLimits.default() }
+}
+
+/// Create a `Deserializer` positioned at byte `0` with explicit `DecodeLimits`.
+@inline
+pub fn Deserializer.with_limits(data: [u8], limits: DecodeLimits) -> Deserializer {
+    Deserializer { data, pos: 0u64, limits }
+}
+
+/// Current byte offset in the underlying slice.
+@inline(always)
+pub fn Deserializer.pos(d: Deserializer) -> u64 { d.pos }
+
+/// Advance the cursor position to `new_pos` (clamped to `data.len()`).
+@inline(always)
+pub fn Deserializer.set_pos(mut d: Deserializer, new_pos: u64) {
+    let n: u64 = d.data.len()
+    d.pos = if new_pos <= n { new_pos } else { n }
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+pub fn Deserializer.remaining(d: Deserializer) -> u64 {
+    let n: u64 = d.data.len()
+    if d.pos >= n { 0u64 } else { n - d.pos }
+}
+
+/// True if no unread bytes remain.
+@inline(always)
+pub fn Deserializer.is_empty(d: Deserializer) -> bool {
+    d.pos >= d.data.len()
+}
+
+/// Active `DecodeLimits` configured on this cursor.
+@inline(always)
+pub fn Deserializer.limits(d: Deserializer) -> DecodeLimits { d.limits }
+
+/// Borrow the unread tail slice `data[pos..]` without copying.
+@inline(always)
+pub fn Deserializer.remaining_bytes(d: Deserializer) -> [u8] {
+    d.data[d.pos..d.data.len()]
+}
+
+/// Verify that all bytes have been consumed, failing `TrailingBytes` otherwise.
+@inline
+pub fn Deserializer.finish(d: Deserializer) fails { PostcardError } {
+    let rem: u64 = d.remaining()
+    if rem != 0u64 {
+        fail PostcardError.TrailingBytes { remaining: rem }
+    }
+}
+
+/// Read `()` (consumes 0 bytes, always succeeds).
+@inline(always)
+pub fn Deserializer.read_unit(mut _d: Deserializer) {}
+
+/// Read a strict `bool` (`0x00 -> false`, `0x01 -> true`, anything else fails `BadBool`).
+@inline(always)
+pub fn Deserializer.read_bool(mut d: Deserializer) -> bool fails { PostcardError } {
+    if d.pos >= d.data.len() {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let b: u8 = d.data[d.pos]
+    if b == 0u8 {
+        d.pos += 1u64
+        false
+    } else if b == 1u8 {
+        d.pos += 1u64
+        true
+    } else {
+        fail PostcardError.BadBool { at: d.pos, byte: b }
+    }
+}
+
+/// Read a strict `Option` tag (`0x00 -> false` / None, `0x01 -> true` / Some, else `BadOption`).
+@inline(always)
+pub fn Deserializer.read_option_tag(mut d: Deserializer) -> bool fails { PostcardError } {
+    if d.pos >= d.data.len() {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let b: u8 = d.data[d.pos]
+    if b == 0u8 {
+        d.pos += 1u64
+        false
+    } else if b == 1u8 {
+        d.pos += 1u64
+        true
+    } else {
+        fail PostcardError.BadOption { at: d.pos, byte: b }
+    }
+}
+
+/// Read a single raw `u8`.
+@inline(always)
+pub fn Deserializer.read_u8(mut d: Deserializer) -> u8 fails { PostcardError } {
+    if d.pos >= d.data.len() {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let b: u8 = d.data[d.pos]
+    d.pos += 1u64
+    b
+}
+
+/// Read a single two's-complement `i8`.
+@inline(always)
+pub fn Deserializer.read_i8(mut d: Deserializer) -> i8 fails { PostcardError } {
+    d.read_u8()?.to_i8()
+}
+
+/// Read a `varint(u16)`.
+@inline(always)
+pub fn Deserializer.read_u16(mut d: Deserializer) -> u16 fails { PostcardError } {
+    let (v, n) = decode_u16_at(d.data, d.pos)?
+    d.pos += n
+    v
+}
+
+/// Read a `varint(u32)`.
+@inline(always)
+pub fn Deserializer.read_u32(mut d: Deserializer) -> u32 fails { PostcardError } {
+    let (v, n) = decode_u32_at(d.data, d.pos)?
+    d.pos += n
+    v
+}
+
+/// Read a `varint(u64)`.
+@inline(always)
+pub fn Deserializer.read_u64(mut d: Deserializer) -> u64 fails { PostcardError } {
+    let (v, n) = decode_u64_at(d.data, d.pos)?
+    d.pos += n
+    v
+}
+
+/// Read a `varint(u128)`.
+@inline(always)
+pub fn Deserializer.read_u128(mut d: Deserializer) -> U128 fails { PostcardError } {
+    let (v, n) = decode_u128_at(d.data, d.pos)?
+    d.pos += n
+    v
+}
+
+/// Read a ZigZag `varint(i16)`.
+@inline(always)
+pub fn Deserializer.read_i16(mut d: Deserializer) -> i16 fails { PostcardError } {
+    zigzag_decode_i16(d.read_u16()?)
+}
+
+/// Read a ZigZag `varint(i32)`.
+@inline(always)
+pub fn Deserializer.read_i32(mut d: Deserializer) -> i32 fails { PostcardError } {
+    zigzag_decode_i32(d.read_u32()?)
+}
+
+/// Read a ZigZag `varint(i64)`.
+@inline(always)
+pub fn Deserializer.read_i64(mut d: Deserializer) -> i64 fails { PostcardError } {
+    zigzag_decode_i64(d.read_u64()?)
+}
+
+/// Read a ZigZag `varint(i128)`.
+@inline(always)
+pub fn Deserializer.read_i128(mut d: Deserializer) -> I128 fails { PostcardError } {
+    zigzag_decode_i128(d.read_u128()?)
+}
+
+/// Read a 4-byte little-endian IEEE 754 `f32`, preserving exact bit patterns including NaN payloads.
+@inline(always)
+pub fn Deserializer.read_f32(mut d: Deserializer) -> f32 fails { PostcardError } {
+    if d.remaining() < 4u64 {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let bits: u32 = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos += 4u64
+    std.f32.from_bits(bits)
+}
+
+/// Read an 8-byte little-endian IEEE 754 `f64`, preserving exact bit patterns including NaN payloads.
+@inline(always)
+pub fn Deserializer.read_f64(mut d: Deserializer) -> f64 fails { PostcardError } {
+    if d.remaining() < 8u64 {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let bits: u64 = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos += 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read a Postcard `char` (varint byte length `1..=4` + single valid UTF-8 Unicode scalar value).
+/// Zero heap allocations. Fails `BadChar` if length is `0` or `> 4`, invalid UTF-8, or > 1 scalar.
+@inline
+pub fn Deserializer.read_char(mut d: Deserializer) -> u32 fails { PostcardError } {
+    let start: u64 = d.pos
+    let sz: u64 = d.read_u64()?
+    if sz > 4u64 {
+        fail PostcardError.BadChar { at: start }
+    }
+    if sz > d.remaining() {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    if sz == 0u64 {
+        fail PostcardError.BadChar { at: start }
+    }
+    let slice: [u8] = d.data[d.pos..d.pos + sz]
+    let dec: std.text.Decoded = try {
+        std.bytes.decode_utf8_at(slice, 0u64)?
+    } catch {
+        std.Malformed { .. } => fail PostcardError.BadChar { at: d.pos }
+    }
+    if dec.len != sz {
+        fail PostcardError.BadChar { at: d.pos }
+    }
+    d.pos += sz
+    dec.c
+}
+
+/// Read `n` raw bytes as a zero-copy slice `[u8]` without allocating.
+@inline
+pub fn Deserializer.read_raw(mut d: Deserializer, n: u64) -> [u8] fails { PostcardError } {
+    if n > d.remaining() {
+        fail PostcardError.UnexpectedEof { at: d.pos }
+    }
+    let start: u64 = d.pos
+    d.pos += n
+    d.data[start..d.pos]
+}
+
+/// Read a length-prefixed byte slice as a zero-copy `[u8]` view (enforcing `limits.max_bytes_len`).
+@inline
+pub fn Deserializer.read_bytes(mut d: Deserializer) -> [u8] fails { PostcardError } {
+    let len: u64 = d.read_u64()?
+    if len > d.limits.max_bytes_len {
+        fail PostcardError.LimitExceeded { limit: d.limits.max_bytes_len, actual: len }
+    }
+    d.read_raw(len)?
+}
+
+/// Read a length-prefixed UTF-8 string as a **zero-copy, validated** `[u8]` slice (0 heap allocs
+/// regardless of string length, enforcing `limits.max_bytes_len`).
+@inline
+pub fn Deserializer.read_str_bytes(mut d: Deserializer) -> [u8] fails { PostcardError } {
+    let slice: [u8] = d.read_bytes()?
+    let payload_start: u64 = d.pos - slice.len()
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { at } => fail PostcardError.BadUtf8 { at: payload_start + at }
+    }
+    slice
+}
+
+/// Read a length-prefixed UTF-8 string as an owned `str` (inline stack SSO for `<= 23B`,
+/// single allocation for `> 23B`, enforcing `limits.max_bytes_len`).
+@inline
+pub fn Deserializer.read_str(mut d: Deserializer) -> str fails { PostcardError } {
+    let slice: [u8] = d.read_bytes()?
+    let payload_start: u64 = d.pos - slice.len()
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { at } => fail PostcardError.BadUtf8 { at: payload_start + at }
+    }
+}
+
+/// Read a sequence length prefix (`varint(u64)`), enforcing `limits.max_seq_len`.
+@inline
+pub fn Deserializer.read_seq_len(mut d: Deserializer) -> u64 fails { PostcardError } {
+    let len: u64 = d.read_u64()?
+    if len > d.limits.max_seq_len {
+        fail PostcardError.LimitExceeded { limit: d.limits.max_seq_len, actual: len }
+    }
+    len
+}
+
+/// Read a map entry count prefix (`varint(u64)`), enforcing `limits.max_seq_len`.
+@inline
+pub fn Deserializer.read_map_len(mut d: Deserializer) -> u64 fails { PostcardError } {
+    d.read_seq_len()?
+}
+
+/// Read an enum variant discriminant (`varint(u32)`).
+@inline(always)
+pub fn Deserializer.read_variant_index(mut d: Deserializer) -> u32 fails { PostcardError } {
+    d.read_u32()?
+}
+
+// --- Fixed-width integer readers (`postcard::fixint::{le, be}` parity) ---
+
+@inline
+pub fn Deserializer.read_u16_le(mut d: Deserializer) -> u16 fails { PostcardError } {
+    if d.remaining() < 2u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u16 = std.bytes.load_u16_le(d.data, d.pos)
+    d.pos += 2u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u32_le(mut d: Deserializer) -> u32 fails { PostcardError } {
+    if d.remaining() < 4u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u32 = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos += 4u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u64_le(mut d: Deserializer) -> u64 fails { PostcardError } {
+    if d.remaining() < 8u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u64 = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos += 8u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u128_le(mut d: Deserializer) -> U128 fails { PostcardError } {
+    if d.remaining() < 16u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let lo: u64 = std.bytes.load_u64_le(d.data, d.pos)
+    let hi: u64 = std.bytes.load_u64_le(d.data, d.pos + 8u64)
+    d.pos += 16u64
+    U128 { lo, hi }
+}
+
+@inline pub fn Deserializer.read_i16_le(mut d: Deserializer) -> i16 fails { PostcardError } { d.read_u16_le()?.to_i16() }
+@inline pub fn Deserializer.read_i32_le(mut d: Deserializer) -> i32 fails { PostcardError } { d.read_u32_le()?.to_i32() }
+@inline pub fn Deserializer.read_i64_le(mut d: Deserializer) -> i64 fails { PostcardError } { d.read_u64_le()?.to_i64() }
+@inline pub fn Deserializer.read_i128_le(mut d: Deserializer) -> I128 fails { PostcardError } { I128.from_u128_bits(d.read_u128_le()?) }
+
+@inline
+pub fn Deserializer.read_u16_be(mut d: Deserializer) -> u16 fails { PostcardError } {
+    if d.remaining() < 2u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u16 = std.bytes.load_u16_be(d.data, d.pos)
+    d.pos += 2u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u32_be(mut d: Deserializer) -> u32 fails { PostcardError } {
+    if d.remaining() < 4u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u32 = std.bytes.load_u32_be(d.data, d.pos)
+    d.pos += 4u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u64_be(mut d: Deserializer) -> u64 fails { PostcardError } {
+    if d.remaining() < 8u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let v: u64 = std.bytes.load_u64_be(d.data, d.pos)
+    d.pos += 8u64
+    v
+}
+
+@inline
+pub fn Deserializer.read_u128_be(mut d: Deserializer) -> U128 fails { PostcardError } {
+    if d.remaining() < 16u64 { fail PostcardError.UnexpectedEof { at: d.pos } }
+    let hi: u64 = std.bytes.load_u64_be(d.data, d.pos)
+    let lo: u64 = std.bytes.load_u64_be(d.data, d.pos + 8u64)
+    d.pos += 16u64
+    U128 { lo, hi }
+}
+
+@inline pub fn Deserializer.read_i16_be(mut d: Deserializer) -> i16 fails { PostcardError } { d.read_u16_be()?.to_i16() }
+@inline pub fn Deserializer.read_i32_be(mut d: Deserializer) -> i32 fails { PostcardError } { d.read_u32_be()?.to_i32() }
+@inline pub fn Deserializer.read_i64_be(mut d: Deserializer) -> i64 fails { PostcardError } { d.read_u64_be()?.to_i64() }
+@inline pub fn Deserializer.read_i128_be(mut d: Deserializer) -> I128 fails { PostcardError } { I128.from_u128_bits(d.read_u128_be()?) }

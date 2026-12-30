@@ -1,0 +1,741 @@
+/// CRC32 checksums (IEEE ISO-HDLC & Castagnoli slicing-by-4), `Encode`/`Decode` codec traits,
+/// and official Postcard framing envelopes (raw, COBS, CRC32, COBS+CRC32, and multi-frame `take_*`).
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// CRC32 — IEEE (ISO-HDLC `0xEDB88320`) & Castagnoli (`0x82F63B78`, slicing-by-4)
+// ---------------------------------------------------------------------------
+
+/// CRC32 polynomial family selector for framing envelopes.
+@derive(Copy, Eq, Show)
+pub enum CrcKind {
+    /// ISO-HDLC / IEEE 802.3 (`0xEDB88320` reflected; check value for `"123456789"` = `0xCBF43926`).
+    Ieee
+    /// Castagnoli / iSCSI / SCTP (`0x82F63B78` reflected; check value for `"123456789"` = `0xE3069283`).
+    Castagnoli
+}
+
+/// Reflected Castagnoli polynomial (`0x82F63B78`).
+priv const CRC32C_POLY: u32 = 0x82F6_3B78u32
+
+/// Compile-time slicing-by-4 lookup tables (4 x 256 `u32` = 4 KiB read-only `const`) for CRC32C.
+priv fn crc32c_make_tables() -> [[u32; 256]; 4] {
+    let tbl: [[u32; 256]; 4] = [[0u32; 256]; 4]
+    for i in 0u64..256u64 {
+        let c: u32 = i.to_u32()
+        for _ in 0u64..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ CRC32C_POLY
+            } else {
+                c = c >> 1u32
+            }
+        }
+        tbl[0u64][i] = c
+    }
+    for k in 1u64..4u64 {
+        for i in 0u64..256u64 {
+            let prev: u32 = tbl[k - 1u64][i]
+            tbl[k][i] = (prev >> 8u32) ^ tbl[0u64][(prev & 0xFFu32).to_u64()]
+        }
+    }
+    tbl
+}
+
+priv const CRC32C_T: [[u32; 256]; 4] = crc32c_make_tables()
+
+/// Compute ISO-HDLC / IEEE 802.3 CRC32 (`0xEDB88320`) over `data`.
+/// Uses `std.hash.crc32` (hardware carry-less folding on native, 4-way table on wasm32).
+@inline
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+/// Continue an incremental IEEE CRC32 computation over `data`.
+@inline
+pub fn crc32_ieee_update(crc: u32, data: [u8]) -> u32 {
+    std.hash.crc32_from(crc, data)
+}
+
+/// Compute Castagnoli CRC32C (`0x82F63B78`) over `data` using slicing-by-4 lookup tables.
+@inline
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_update(0u32, data)
+}
+
+/// Continue an incremental Castagnoli CRC32C computation over `data` (zero heap allocations).
+@overflow(wrap)
+pub fn crc32c_update(crc: u32, data: [u8]) -> u32 {
+    let c: u32 = crc ^ 0xFFFF_FFFFu32
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w: u32 = std.bytes.load_u32_le(data, i) ^ c
+        c = (CRC32C_T[3u64][(w & 0xFFu32).to_u64()]
+            ^ CRC32C_T[2u64][((w >> 8u32) & 0xFFu32).to_u64()])
+            ^ (CRC32C_T[1u64][((w >> 16u32) & 0xFFu32).to_u64()]
+                ^ CRC32C_T[0u64][(w >> 24u32).to_u64()])
+        i += 4u64
+    }
+    while i < n {
+        c = CRC32C_T[0u64][((c ^ data[i].to_u32()) & 0xFFu32).to_u64()] ^ (c >> 8u32)
+        i += 1u64
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+/// Compute CRC32 using the selected `CrcKind`.
+@inline
+pub fn crc32_compute(kind: CrcKind, data: [u8]) -> u32 {
+    match kind {
+        .Ieee => crc32_ieee(data),
+        .Castagnoli => crc32c(data),
+    }
+}
+
+/// Continue an incremental CRC32 computation using the selected `CrcKind`.
+@inline
+pub fn crc32_update(kind: CrcKind, crc: u32, data: [u8]) -> u32 {
+    match kind {
+        .Ieee => crc32_ieee_update(crc, data),
+        .Castagnoli => crc32c_update(crc, data),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw payload framing wrappers (CRC32 & COBS+CRC32)
+// ---------------------------------------------------------------------------
+
+/// Append a 4-byte little-endian CRC32 trailer to `payload`, returning `payload || crc32_le`.
+pub fn wrap_crc32(payload: [u8], kind: CrcKind) -> Vec<u8> {
+    let crc: u32 = crc32_compute(kind, payload)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+/// Verify and strip a 4-byte little-endian CRC32 trailer from `frame` with zero heap allocations,
+/// returning a zero-copy slice of the verified payload.
+@inline
+pub fn unwrap_crc32(frame: [u8], kind: CrcKind) -> [u8] fails { PostcardError } {
+    let n: u64 = frame.len()
+    if n < 4u64 {
+        fail PostcardError.UnexpectedEof { at: n }
+    }
+    let body_len: u64 = n - 4u64
+    let body: [u8] = frame[0u64..body_len]
+    let expected: u32 = std.bytes.load_u32_le(frame, body_len)
+    let actual: u32 = crc32_compute(kind, body)
+    if actual != expected {
+        fail PostcardError.CrcMismatch { expected, actual }
+    }
+    body
+}
+
+/// Wrap `payload` with a 4-byte little-endian CRC32 trailer and COBS-encode it with trailing `0x00`.
+pub fn wrap_cobs_crc32(payload: [u8], kind: CrcKind) -> Vec<u8> {
+    let raw: Vec<u8> = wrap_crc32(payload, kind)
+    cobs_encode_with_sentinel(raw.view_of())
+}
+
+/// Decode a COBS frame (with optional trailing `0x00`) and verify/strip its 4-byte LE CRC32 trailer.
+pub fn unwrap_cobs_crc32(frame: [u8], kind: CrcKind) -> Vec<u8> fails { PostcardError } {
+    let decoded: Vec<u8> = cobs_decode(frame)?
+    let body: [u8] = unwrap_crc32(decoded.view_of(), kind)?
+    let body_len: u64 = body.len()
+    decoded.truncate(body_len)
+    decoded
+}
+
+/// Zero-allocation in-place COBS + CRC32 unwrap over a raw COBS frame (without trailing `0x00`).
+/// Returns the verified payload length `n`, residing in `frame[0..n]`.
+pub fn unwrap_cobs_crc32_in_place(mut frame: [u8], kind: CrcKind) -> u64 fails { PostcardError } {
+    let decoded_len: u64 = cobs_decode_in_place(mut frame)?
+    let body: [u8] = unwrap_crc32(frame[0u64..decoded_len], kind)?
+    body.len()
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic `Encode` / `Decode` traits & standard type implementations
+// ---------------------------------------------------------------------------
+
+/// Types that can serialize themselves into a Postcard [[Serializer]].
+pub trait Encode {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError }
+}
+
+/// Types that can deserialize an owned value from a Postcard [[Deserializer]].
+/// Returns `(decoded_value, next_cursor_pos)` so `Deserializer` stays zero-copy and `Copy`.
+pub trait Decode {
+    fn decode(de: Deserializer) -> (Self, u64) from {} fails { PostcardError }
+}
+
+/// Convenience method to decode any `T: Decode` from `d` and advance `d`'s cursor in place.
+@inline
+pub fn Deserializer.decode_value<T: Decode>(mut d: Deserializer) -> T from {} fails { PostcardError } {
+    let (val, next_pos): (T, u64) = Decode.decode(d)?
+    d.set_pos(next_pos)
+    val
+}
+
+impl Encode for () {
+    @inline fn encode(_v: Self, mut _ser: Serializer) fails { PostcardError } {}
+}
+impl Decode for () {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } { ((), de.pos()) }
+}
+
+impl Encode for bool {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_bool(v) }
+}
+impl Decode for bool {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: bool = d.read_bool()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for u8 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_u8(v) }
+}
+impl Decode for u8 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: u8 = d.read_u8()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for i8 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_i8(v) }
+}
+impl Decode for i8 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: i8 = d.read_i8()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for u16 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_u16(v) }
+}
+impl Decode for u16 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: u16 = d.read_u16()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for i16 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_i16(v) }
+}
+impl Decode for i16 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: i16 = d.read_i16()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for u32 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_u32(v) }
+}
+impl Decode for u32 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: u32 = d.read_u32()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for i32 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_i32(v) }
+}
+impl Decode for i32 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: i32 = d.read_i32()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for u64 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_u64(v) }
+}
+impl Decode for u64 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: u64 = d.read_u64()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for i64 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_i64(v) }
+}
+impl Decode for i64 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: i64 = d.read_i64()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for U128 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_u128(v) }
+}
+impl Decode for U128 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: U128 = d.read_u128()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for I128 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_i128(v) }
+}
+impl Decode for I128 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: I128 = d.read_i128()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for f32 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_f32(v) }
+}
+impl Decode for f32 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: f32 = d.read_f32()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for f64 {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_f64(v) }
+}
+impl Decode for f64 {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: f64 = d.read_f64()?
+        (v, d.pos())
+    }
+}
+
+impl Encode for str {
+    @inline fn encode(v: Self, mut ser: Serializer) fails { PostcardError } { ser.write_str(v) }
+}
+impl Decode for str {
+    @inline fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let v: str = d.read_str()?
+        (move v, d.pos())
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        match v {
+            .None => ser.write_option_none(),
+            .Some(inner) => {
+                ser.write_option_some()
+                Encode.encode(inner, mut ser)?
+            },
+        }
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        if d.read_option_tag()? {
+            let v: T = d.decode_value<T>()?
+            (.Some(move v), d.pos())
+        } else {
+            (.None, d.pos())
+        }
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        ser.write_seq_len(v.len())
+        for item in v {
+            Encode.encode(item, mut ser)?
+        }
+    }
+}
+
+impl<T: Decode> Decode for Vec<T> {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let len: u64 = d.read_seq_len()?
+        // Cap initial capacity by remaining bytes (or 256 for ZSTs) to prevent OOM on truncated input.
+        let rem: u64 = d.remaining()
+        let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= 256u64 { len } else { rem }
+        let out: Vec<T> = Vec.with_capacity<T>(cap)
+        let zst_count: u64 = 0u64
+        let max_zsts: u64 = d.limits().max_zsts
+        for _ in 0u64..len {
+            let before: u64 = d.pos()
+            let item: T = d.decode_value<T>()?
+            if d.pos() == before {
+                zst_count += 1u64
+                if zst_count > max_zsts {
+                    fail PostcardError.LimitExceeded { limit: max_zsts, actual: zst_count }
+                }
+            }
+            out.push(move item)
+        }
+        (move out, d.pos())
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        Encode.encode(v.0, mut ser)?
+        Encode.encode(v.1, mut ser)?
+    }
+}
+
+impl<A: Decode, B: Decode> Decode for (A, B) {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let a: A = d.decode_value<A>()?
+        let b: B = d.decode_value<B>()?
+        ((move a, move b), d.pos())
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode> Encode for (A, B, C) {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        Encode.encode(v.0, mut ser)?
+        Encode.encode(v.1, mut ser)?
+        Encode.encode(v.2, mut ser)?
+    }
+}
+
+impl<A: Decode, B: Decode, C: Decode> Decode for (A, B, C) {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let a: A = d.decode_value<A>()?
+        let b: B = d.decode_value<B>()?
+        let c: C = d.decode_value<C>()?
+        ((move a, move b, move c), d.pos())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Official Postcard Framing Envelopes (Raw, COBS, CRC32, COBS+CRC32, Streaming)
+// ---------------------------------------------------------------------------
+
+/// Serialize `value` into a raw Postcard `Vec<u8>`.
+pub fn to_stdvec<T: Encode>(value: T) -> Vec<u8> fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    Encode.encode(value, mut ser)?
+    ser.into_vec()
+}
+
+/// Serialize `value` into a fixed byte slice `dst`, returning the number of bytes written.
+pub fn to_slice<T: Encode>(value: T, mut dst: [u8]) -> u64 fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    Encode.encode(value, mut ser)?
+    let bytes: [u8] = ser.as_bytes()
+    let n: u64 = bytes.len()
+    if n > dst.len() {
+        fail PostcardError.BufferFull { needed: n, available: dst.len() }
+    }
+    for i in 0u64..n {
+        dst[i] = bytes[i]
+    }
+    n
+}
+
+/// Deserialize `T` from raw Postcard bytes (ignores trailing bytes, matching `postcard::from_bytes`).
+pub fn from_bytes<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    let de: Deserializer = Deserializer.new(data)
+    de.decode_value<T>()?
+}
+
+/// Deserialize `T` from raw Postcard bytes, rejecting any trailing unread bytes.
+pub fn from_bytes_exact<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    let de: Deserializer = Deserializer.new(data)
+    let val: T = de.decode_value<T>()?
+    de.finish()?
+    val
+}
+
+/// Deserialize `T` from raw Postcard bytes with custom [[DecodeLimits]].
+pub fn from_bytes_with_limits<T: Decode>(data: [u8], limits: DecodeLimits) -> T from {} fails { PostcardError } {
+    let de: Deserializer = Deserializer.with_limits(data, limits)
+    de.decode_value<T>()?
+}
+
+/// Deserialize one `T` from the front of `data` and return `(value, remaining_slice)` for
+/// zero-copy multi-message streaming (matches `postcard::take_from_bytes`).
+pub fn take_from_bytes<T: Decode>(data: [u8]) -> (T, [u8]) from { data } fails { PostcardError } {
+    let de: Deserializer = Deserializer.new(data)
+    let val: T = de.decode_value<T>()?
+    (move val, de.remaining_bytes())
+}
+
+/// Deserialize one `T` from `data` with explicit [[DecodeLimits]], returning `(value, remaining_slice)`.
+pub fn take_from_bytes_with_limits<T: Decode>(
+    data: [u8],
+    limits: DecodeLimits,
+) -> (T, [u8]) from { data } fails { PostcardError } {
+    let de: Deserializer = Deserializer.with_limits(data, limits)
+    let val: T = de.decode_value<T>()?
+    (move val, de.remaining_bytes())
+}
+
+/// Serialize `value` and COBS-encode it with a trailing `0x00` sentinel byte.
+pub fn to_stdvec_cobs<T: Encode>(value: T) -> Vec<u8> fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    Encode.encode(value, mut ser)?
+    cobs_encode_with_sentinel(ser.as_bytes())
+}
+
+/// Decode a `0x00`-terminated COBS frame from `data` (skipping leading `0x00`s) and deserialize `T`.
+pub fn from_bytes_cobs<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    let (payload, _rem) = cobs_take_frame(data)?
+    from_bytes<T>(payload.view_of())?
+}
+
+/// Zero-allocation in-place COBS decode and deserialize of `T` from a mutable `0x00`-terminated stream.
+pub fn from_bytes_cobs_in_place<T: Decode>(mut data: [u8]) -> T from {} fails { PostcardError } {
+    match cobs_take_frame_in_place(mut data) {
+        .Ready { start, len, .. } => from_bytes<T>(data[start..start + len])?,
+        .NoFrame { .. } => fail PostcardError.CobsNoFrame,
+        .Truncated { .. } => fail PostcardError.CobsTruncated,
+        .InvalidFrame { at, .. } => fail PostcardError.CobsInvalidFrame { at },
+    }
+}
+
+/// Decode the first `0x00`-terminated COBS frame in `data`, deserialize `T`, and return
+/// `(value, remaining_slice)` after the sentinel (matches `postcard_cobs::take_from_bytes_cobs`).
+pub fn take_from_bytes_cobs<T: Decode>(data: [u8]) -> (T, [u8]) from { data } fails { PostcardError } {
+    let (payload, rest) = cobs_take_frame(data)?
+    let val: T = from_bytes<T>(payload.view_of())?
+    (move val, rest)
+}
+
+/// Zero-allocation in-place streaming COBS deserialize: returns `(value, bytes_consumed)` so the
+/// caller continues with `data[consumed..]`.
+pub fn take_from_bytes_cobs_in_place<T: Decode>(mut data: [u8]) -> (T, u64) from {} fails { PostcardError } {
+    match cobs_take_frame_in_place(mut data) {
+        .Ready { start, len, consumed } => {
+            let val: T = from_bytes<T>(data[start..start + len])?
+            (move val, consumed)
+        },
+        .NoFrame { .. } => fail PostcardError.CobsNoFrame,
+        .Truncated { .. } => fail PostcardError.CobsTruncated,
+        .InvalidFrame { at, .. } => fail PostcardError.CobsInvalidFrame { at },
+    }
+}
+
+/// Serialize `value` with a 4-byte little-endian IEEE CRC32 trailer (`payload || crc32_le`).
+pub fn to_stdvec_crc32<T: Encode>(value: T) -> Vec<u8> fails { PostcardError } {
+    to_stdvec_crc32_with(value, .Ieee)?
+}
+
+/// Verify the 4-byte little-endian IEEE CRC32 trailer and deserialize `T`.
+pub fn from_bytes_crc32<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    from_bytes_crc32_with<T>(data, .Ieee)?
+}
+
+/// Serialize `value` with a 4-byte little-endian Castagnoli CRC32C trailer.
+pub fn to_stdvec_crc32c<T: Encode>(value: T) -> Vec<u8> fails { PostcardError } {
+    to_stdvec_crc32_with(value, .Castagnoli)?
+}
+
+/// Verify the 4-byte little-endian Castagnoli CRC32C trailer and deserialize `T`.
+pub fn from_bytes_crc32c<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    from_bytes_crc32_with<T>(data, .Castagnoli)?
+}
+
+/// Serialize `value` with a 4-byte little-endian CRC32 trailer using `kind`.
+pub fn to_stdvec_crc32_with<T: Encode>(value: T, kind: CrcKind) -> Vec<u8> fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    Encode.encode(value, mut ser)?
+    let crc: u32 = crc32_compute(kind, ser.as_bytes())
+    ser.write_u32_le(crc)
+    ser.into_vec()
+}
+
+/// Verify the 4-byte little-endian CRC32 trailer (using `kind`) and deserialize `T` with zero copy.
+pub fn from_bytes_crc32_with<T: Decode>(data: [u8], kind: CrcKind) -> T from {} fails { PostcardError } {
+    let body: [u8] = unwrap_crc32(data, kind)?
+    from_bytes<T>(body)?
+}
+
+/// Serialize `value` with a 4-byte LE IEEE CRC32 trailer, then COBS-encode with trailing `0x00`.
+pub fn to_stdvec_cobs_crc32<T: Encode>(value: T) -> Vec<u8> fails { PostcardError } {
+    to_stdvec_cobs_crc32_with(value, .Ieee)?
+}
+
+/// Decode a `0x00`-terminated COBS frame, verify its 4-byte LE IEEE CRC32 trailer, and deserialize `T`.
+pub fn from_bytes_cobs_crc32<T: Decode>(data: [u8]) -> T from {} fails { PostcardError } {
+    from_bytes_cobs_crc32_with<T>(data, .Ieee)?
+}
+
+/// Decode a `0x00`-terminated COBS+CRC32(IEEE) frame from `data` and return `(value, remaining_slice)`.
+pub fn take_from_bytes_cobs_crc32<T: Decode>(data: [u8]) -> (T, [u8]) from { data } fails { PostcardError } {
+    take_from_bytes_cobs_crc32_with<T>(data, .Ieee)?
+}
+
+/// Zero-allocation in-place COBS+CRC32(IEEE) decode and deserialize of `T`.
+pub fn from_bytes_cobs_crc32_in_place<T: Decode>(mut data: [u8]) -> T from {} fails { PostcardError } {
+    from_bytes_cobs_crc32_in_place_with<T>(mut data, .Ieee)?
+}
+
+/// Serialize `value` with a 4-byte LE CRC32 (`kind`), then COBS-encode with trailing `0x00`.
+pub fn to_stdvec_cobs_crc32_with<T: Encode>(value: T, kind: CrcKind) -> Vec<u8> fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    Encode.encode(value, mut ser)?
+    let crc: u32 = crc32_compute(kind, ser.as_bytes())
+    ser.write_u32_le(crc)
+    cobs_encode_with_sentinel(ser.as_bytes())
+}
+
+/// Decode a `0x00`-terminated COBS frame, verify its 4-byte LE CRC32 (`kind`), and deserialize `T`.
+pub fn from_bytes_cobs_crc32_with<T: Decode>(data: [u8], kind: CrcKind) -> T from {} fails { PostcardError } {
+    let (decoded, _rest) = cobs_take_frame(data)?
+    let body: [u8] = unwrap_crc32(decoded.view_of(), kind)?
+    from_bytes<T>(body)?
+}
+
+/// Decode the first `0x00`-terminated COBS+CRC32(`kind`) frame and return `(value, remaining_slice)`.
+pub fn take_from_bytes_cobs_crc32_with<T: Decode>(
+    data: [u8],
+    kind: CrcKind,
+) -> (T, [u8]) from { data } fails { PostcardError } {
+    let (decoded, rest) = cobs_take_frame(data)?
+    let body: [u8] = unwrap_crc32(decoded.view_of(), kind)?
+    let val: T = from_bytes<T>(body)?
+    (move val, rest)
+}
+
+/// Zero-allocation in-place COBS+CRC32(`kind`) decode and deserialize of `T`.
+pub fn from_bytes_cobs_crc32_in_place_with<T: Decode>(
+    mut data: [u8],
+    kind: CrcKind,
+) -> T from {} fails { PostcardError } {
+    match cobs_take_frame_in_place(mut data) {
+        .Ready { start, len, .. } => {
+            let body: [u8] = unwrap_crc32(data[start..start + len], kind)?
+            from_bytes<T>(body)?
+        },
+        .NoFrame { .. } => fail PostcardError.CobsNoFrame,
+        .Truncated { .. } => fail PostcardError.CobsTruncated,
+        .InvalidFrame { at, .. } => fail PostcardError.CobsInvalidFrame { at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed streaming helper on `CobsAccumulator`
+// ---------------------------------------------------------------------------
+
+/// Result of feeding wire bytes into [[CobsAccumulator.feed]] or [[CobsAccumulator.feed_crc32]].
+@derive(Copy, Eq, Show)
+pub enum CobsFeedResult<T> {
+    /// All bytes consumed; frame still incomplete.
+    Consumed
+    /// Frame exceeded accumulator capacity; remaining input starts at `input[consumed..]`.
+    OverFull { pub consumed: u64 }
+    /// Frame decoding, CRC32 verification, or deserialization failed; remaining input starts at `input[consumed..]`.
+    Error { pub error: PostcardError, pub consumed: u64 }
+    /// Successfully decoded a message; remaining input starts at `input[consumed..]`.
+    Value { pub value: T, pub consumed: u64 }
+}
+
+/// Feed wire bytes into `acc`, COBS-decode in place, and deserialize `T` upon seeing `0x00`.
+pub fn CobsAccumulator.feed<T: Decode>(mut acc: CobsAccumulator, input: [u8]) -> CobsFeedResult<T> {
+    match acc.feed_raw(input) {
+        .Consumed => .Consumed,
+        .OverFull { consumed } => .OverFull { consumed },
+        .FrameError { error, consumed } => .Error { error, consumed },
+        .Ready { frame_len, consumed } => {
+            let bytes: [u8] = acc.frame_bytes(frame_len)
+            try {
+                let value: T = from_bytes<T>(bytes)?
+                CobsFeedResult.Value { value: move value, consumed }
+            } catch {
+                e => CobsFeedResult.Error { error: e, consumed }
+            }
+        },
+    }
+}
+
+/// Feed wire bytes into `acc`, COBS-decode in place, verify the 4-byte LE CRC32 (`kind`), and deserialize `T`.
+pub fn CobsAccumulator.feed_crc32<T: Decode>(
+    mut acc: CobsAccumulator,
+    input: [u8],
+    kind: CrcKind,
+) -> CobsFeedResult<T> {
+    match acc.feed_raw(input) {
+        .Consumed => .Consumed,
+        .OverFull { consumed } => .OverFull { consumed },
+        .FrameError { error, consumed } => .Error { error, consumed },
+        .Ready { frame_len, consumed } => {
+            let bytes: [u8] = acc.frame_bytes(frame_len)
+            try {
+                let body: [u8] = unwrap_crc32(bytes, kind)?
+                let value: T = from_bytes<T>(body)?
+                CobsFeedResult.Value { value: move value, consumed }
+            } catch {
+                e => CobsFeedResult.Error { error: e, consumed }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closure-based ergonomic helpers (zero boilerplate for ad-hoc structs/enums)
+// ---------------------------------------------------------------------------
+
+/// Encode an arbitrary structure via a closure into a raw Postcard `Vec<u8>`.
+pub fn to_stdvec_with(f: (mut Serializer) -> () fails E) -> Vec<u8> fails E {
+    let ser: Serializer = Serializer.new()
+    f(mut ser)?
+    ser.into_vec()
+}
+
+/// Encode an arbitrary structure via a closure into a COBS-framed `Vec<u8>` (with `0x00` sentinel).
+pub fn to_stdvec_cobs_with(f: (mut Serializer) -> () fails E) -> Vec<u8> fails E {
+    let ser: Serializer = Serializer.new()
+    f(mut ser)?
+    cobs_encode_with_sentinel(ser.as_bytes())
+}
+
+/// Encode an arbitrary structure via a closure into a CRC32-protected `Vec<u8>`.
+pub fn to_stdvec_crc32_fn(
+    kind: CrcKind,
+    f: (mut Serializer) -> () fails E,
+) -> Vec<u8> fails E {
+    let ser: Serializer = Serializer.new()
+    f(mut ser)?
+    let crc: u32 = crc32_compute(kind, ser.as_bytes())
+    ser.write_u32_le(crc)
+    ser.into_vec()
+}
+
+/// Encode an arbitrary structure via a closure into a COBS + CRC32 `Vec<u8>` (with `0x00` sentinel).
+pub fn to_stdvec_cobs_crc32_fn(
+    kind: CrcKind,
+    f: (mut Serializer) -> () fails E,
+) -> Vec<u8> fails E {
+    let ser: Serializer = Serializer.new()
+    f(mut ser)?
+    let crc: u32 = crc32_compute(kind, ser.as_bytes())
+    ser.write_u32_le(crc)
+    cobs_encode_with_sentinel(ser.as_bytes())
+}

@@ -1,0 +1,641 @@
+/// Conformance tests porting `postcard-core/tests/wire.rs`, `primitives.rs`,
+/// `postcard/tests/loopback.rs`, `composites.rs`, `fixint.rs`, 128-bit integer tests,
+/// and `@budget(max_heap_allocs: 0)` zero-allocation proofs for `Deserializer` and varint codecs.
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// Helper structs & enums from `postcard/tests/loopback.rs` & `composites.rs`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct BasicU8S {
+    pub st: u16
+    pub ei: u8
+    pub sf: u64
+    pub tt: u32
+}
+
+impl Encode for BasicU8S {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        ser.write_u16(v.st)
+        ser.write_u8(v.ei)
+        ser.write_u64(v.sf)
+        ser.write_u32(v.tt)
+    }
+}
+
+impl Decode for BasicU8S {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let st: u16 = d.read_u16()?
+        let ei: u8 = d.read_u8()?
+        let sf: u64 = d.read_u64()?
+        let tt: u32 = d.read_u32()?
+        (BasicU8S { st, ei, sf, tt }, d.pos())
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct EnumStruct {
+    pub eight: u8
+    pub sixt: u16
+}
+
+@derive(Copy, Eq, Show)
+priv enum DataEnum {
+    Bib(u16)
+    Bim(u64)
+    Bap(u8)
+    Kim(EnumStruct)
+    Chi { pub a: u8, pub b: u32 }
+    Sho(u16, u8)
+}
+
+impl Encode for DataEnum {
+    fn encode(v: Self, mut ser: Serializer) fails { PostcardError } {
+        match v {
+            .Bib(x) => { ser.write_variant_index(0u32); ser.write_u16(x) },
+            .Bim(x) => { ser.write_variant_index(1u32); ser.write_u64(x) },
+            .Bap(x) => { ser.write_variant_index(2u32); ser.write_u8(x) },
+            .Kim(s) => { ser.write_variant_index(3u32); ser.write_u8(s.eight); ser.write_u16(s.sixt) },
+            .Chi { a, b } => { ser.write_variant_index(4u32); ser.write_u8(a); ser.write_u32(b) },
+            .Sho(x, y) => { ser.write_variant_index(5u32); ser.write_u16(x); ser.write_u8(y) },
+        }
+    }
+}
+
+impl Decode for DataEnum {
+    fn decode(de: Deserializer) -> (Self, u64) fails { PostcardError } {
+        let d: Deserializer = de
+        let idx: u32 = d.read_variant_index()?
+        let v: DataEnum = match idx {
+            0u32 => .Bib(d.read_u16()?),
+            1u32 => .Bim(d.read_u64()?),
+            2u32 => .Bap(d.read_u8()?),
+            3u32 => {
+                let eight: u8 = d.read_u8()?
+                let sixt: u16 = d.read_u16()?
+                .Kim(EnumStruct { eight, sixt })
+            },
+            4u32 => {
+                let a: u8 = d.read_u8()?
+                let b: u32 = d.read_u32()?
+                .Chi { a, b }
+            },
+            5u32 => {
+                let x: u16 = d.read_u16()?
+                let y: u8 = d.read_u8()?
+                .Sho(x, y)
+            },
+            _ => fail PostcardError.InvalidVariant { index: idx },
+        }
+        (v, d.pos())
+    }
+}
+
+priv fn make_run(byte: u8, n: u64, last: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + 1u64)
+    for _ in 0u64..n { out.push(byte) }
+    out.push(last)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unit, bool, u8, i8 (exact upstream `wire.rs` vectors)
+// ---------------------------------------------------------------------------
+
+test "wire: unit encoding and decode leaves trailing bytes" {
+    assert to_stdvec(())?.len() == 0u64
+    let ser: Serializer = Serializer.new()
+    ser.write_u8(0xAAu8)
+    ser.write_unit()
+    ser.write_u8(0xBBu8)
+    assert std.bytes.eq(ser.as_bytes(), b"\xAA\xBB")
+
+    let de_empty: Deserializer = Deserializer.new(b"")
+    de_empty.read_unit()
+    assert de_empty.is_empty()
+
+    for i in 0u64..256u64 {
+        let arr: [u8; 1] = [i.to_u8()]
+        let de: Deserializer = Deserializer.new(arr)
+        de.read_unit()
+        assert de.remaining() == 1u64
+        assert de.remaining_bytes()[0u64] == i.to_u8()
+    }
+}
+
+test "wire: bool encoding and strict 0|1 rejection" {
+    assert std.bytes.eq(to_stdvec(false)?.view_of(), b"\x00")
+    assert std.bytes.eq(to_stdvec(true)?.view_of(), b"\x01")
+    assert !from_bytes_exact<bool>(b"\x00")?
+    assert from_bytes_exact<bool>(b"\x01")?
+
+    for b in 2u64..256u64 {
+        let arr: [u8; 1] = [b.to_u8()]
+        let res = try from_bytes<bool>(arr)
+        assert res == .Err(PostcardError.BadBool { at: 0u64, byte: b.to_u8() })
+    }
+    assert (try from_bytes<bool>(b"")) == .Err(PostcardError.UnexpectedEof { at: 0u64 })
+}
+
+test "wire: u8 and i8 all 256 values and two's complement" {
+    for v in 0u64..256u64 {
+        let b: u8 = v.to_u8()
+        let enc: Vec<u8> = to_stdvec(b)?
+        assert enc.len() == 1u64 && enc[0u64] == b
+        let pair: [u8; 2] = [b, 0xAAu8]
+        let (got, rest) = take_from_bytes<u8>(pair)?
+        assert got == b && std.bytes.eq(rest, b"\xAA")
+
+        let sb: i8 = b.to_i8()
+        let senc: Vec<u8> = to_stdvec(sb)?
+        assert senc.len() == 1u64 && senc[0u64] == b
+        let (sgot, srest) = take_from_bytes<i8>(pair)?
+        assert sgot == sb && std.bytes.eq(srest, b"\xAA")
+    }
+    assert std.bytes.eq(to_stdvec(0i8)?.view_of(), b"\x00")
+    assert std.bytes.eq(to_stdvec(1i8)?.view_of(), b"\x01")
+    assert std.bytes.eq(to_stdvec(127i8)?.view_of(), b"\x7F")
+    assert std.bytes.eq(to_stdvec(-1i8)?.view_of(), b"\xFF")
+    assert std.bytes.eq(to_stdvec(-128i8)?.view_of(), b"\x80")
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned & Signed Varints + ZigZag (exact spec tables & boundaries)
+// ---------------------------------------------------------------------------
+
+test "varint: unsigned u16 spec examples" {
+    assert std.bytes.eq(encode_u16(0u16).view_of(), b"\x00")
+    assert std.bytes.eq(encode_u16(127u16).view_of(), b"\x7F")
+    assert std.bytes.eq(encode_u16(128u16).view_of(), b"\x80\x01")
+    assert std.bytes.eq(encode_u16(16383u16).view_of(), b"\xFF\x7F")
+    assert std.bytes.eq(encode_u16(16384u16).view_of(), b"\x80\x80\x01")
+    assert std.bytes.eq(encode_u16(16385u16).view_of(), b"\x81\x80\x01")
+    assert std.bytes.eq(encode_u16(65535u16).view_of(), b"\xFF\xFF\x03")
+
+    for v in [0u16, 127u16, 128u16, 16383u16, 16384u16, 16385u16, 65535u16] {
+        let enc: Vec<u8> = encode_u16(v)
+        assert enc.len() == varint_len_u16(v)
+        let (dec, n) = decode_u16(enc.view_of())?
+        assert dec == v && n == enc.len()
+    }
+}
+
+test "varint: signed i16 zigzag spec examples" {
+    assert std.bytes.eq(encode_i16(0i16).view_of(), b"\x00")
+    assert std.bytes.eq(encode_i16(-1i16).view_of(), b"\x01")
+    assert std.bytes.eq(encode_i16(1i16).view_of(), b"\x02")
+    assert std.bytes.eq(encode_i16(63i16).view_of(), b"\x7E")
+    assert std.bytes.eq(encode_i16(-64i16).view_of(), b"\x7F")
+    assert std.bytes.eq(encode_i16(64i16).view_of(), b"\x80\x01")
+    assert std.bytes.eq(encode_i16(-65i16).view_of(), b"\x81\x01")
+    assert std.bytes.eq(encode_i16(32767i16).view_of(), b"\xFE\xFF\x03")
+    assert std.bytes.eq(encode_i16(-32768i16).view_of(), b"\xFF\xFF\x03")
+
+    for v in [0i16, -1i16, 1i16, 63i16, -64i16, 64i16, -65i16, 32767i16, -32768i16] {
+        let enc: Vec<u8> = encode_i16(v)
+        assert enc.len() == varint_len_i16(v)
+        let (dec, n) = decode_i16(enc.view_of())?
+        assert dec == v && n == enc.len()
+    }
+}
+
+test "varint: zigzag exact bijections across i16, i32, i64, i128" {
+    assert zigzag_encode_i16(0i16) == 0u16
+    assert zigzag_encode_i16(-1i16) == 1u16
+    assert zigzag_encode_i16(1i16) == 2u16
+    assert zigzag_encode_i16(-2i16) == 3u16
+    assert zigzag_encode_i16(std.i16.MIN) == std.u16.MAX
+    assert zigzag_encode_i16(std.i16.MAX) == std.u16.MAX - 1u16
+
+    assert zigzag_encode_i32(std.i32.MIN) == std.u32.MAX
+    assert zigzag_encode_i32(std.i32.MAX) == std.u32.MAX - 1u32
+    assert zigzag_decode_i32(std.u32.MAX) == std.i32.MIN
+    assert zigzag_decode_i32(std.u32.MAX - 1u32) == std.i32.MAX
+
+    assert zigzag_encode_i64(std.i64.MIN) == std.u64.MAX
+    assert zigzag_encode_i64(std.i64.MAX) == std.u64.MAX - 1u64
+    assert zigzag_decode_i64(std.u64.MAX) == std.i64.MIN
+    assert zigzag_decode_i64(std.u64.MAX - 1u64) == std.i64.MAX
+
+    assert zigzag_encode_i128(I128.ZERO) == U128.ZERO
+    assert zigzag_encode_i128(I128.NEG_ONE) == U128.ONE
+    assert zigzag_encode_i128(I128.ONE) == U128.from_u64(2u64)
+    assert zigzag_encode_i128(I128.from_i64(-2i64)) == U128.from_u64(3u64)
+    assert zigzag_encode_i128(I128.MIN) == U128.MAX
+    assert zigzag_encode_i128(I128.MAX) == U128.wrapping_sub(U128.MAX, U128.ONE)
+    assert zigzag_decode_i128(U128.MAX) == I128.MIN
+    assert zigzag_decode_i128(U128.wrapping_sub(U128.MAX, U128.ONE)) == I128.MAX
+}
+
+test "varint: 7-bit boundaries across u32, u64, u128, i32, i64, i128" {
+    // u32 boundaries
+    assert std.bytes.eq(encode_u32((1u32 << 21u32) - 1u32).view_of(), b"\xFF\xFF\x7F")
+    assert std.bytes.eq(encode_u32(1u32 << 21u32).view_of(), b"\x80\x80\x80\x01")
+    assert std.bytes.eq(encode_u32((1u32 << 28u32) - 1u32).view_of(), b"\xFF\xFF\xFF\x7F")
+    assert std.bytes.eq(encode_u32(1u32 << 28u32).view_of(), b"\x80\x80\x80\x80\x01")
+    assert std.bytes.eq(encode_u32(std.u32.MAX).view_of(), b"\xFF\xFF\xFF\xFF\x0F")
+    assert decode_u32(b"\xFF\xFF\xFF\xFF\x0F")?.0 == std.u32.MAX
+
+    // u64 boundaries
+    assert encode_u64((1u64 << 56u64) - 1u64) == make_run(0xFFu8, 7u64, 0x7Fu8)
+    assert encode_u64(1u64 << 56u64) == make_run(0x80u8, 8u64, 0x01u8)
+    assert encode_u64((1u64 << 63u64) - 1u64) == make_run(0xFFu8, 8u64, 0x7Fu8)
+    assert encode_u64(1u64 << 63u64) == make_run(0x80u8, 9u64, 0x01u8)
+    assert encode_u64(std.u64.MAX) == make_run(0xFFu8, 9u64, 0x01u8)
+    assert decode_u64(make_run(0xFFu8, 9u64, 0x01u8).view_of())?.0 == std.u64.MAX
+
+    // u128 boundaries (bit 63 crossing, 1<<126, 1<<127, MAX)
+    let u128_bit63: U128 = U128.from_u64(1u64 << 63u64)
+    let u128_bit64: U128 = U128.from_halves(1u64, 0u64)
+    let u128_126: U128 = U128.shl(U128.ONE, 126u64)
+    let u128_126_m1: U128 = U128.wrapping_sub(u128_126, U128.ONE)
+    let u128_127: U128 = U128.shl(U128.ONE, 127u64)
+    assert decode_u128(encode_u128(u128_bit63).view_of())?.0 == u128_bit63
+    assert decode_u128(encode_u128(u128_bit64).view_of())?.0 == u128_bit64
+    assert encode_u128(u128_126_m1) == make_run(0xFFu8, 17u64, 0x7Fu8)
+    assert encode_u128(u128_126) == make_run(0x80u8, 18u64, 0x01u8)
+    assert encode_u128(u128_127) == make_run(0x80u8, 18u64, 0x02u8)
+    assert encode_u128(U128.MAX) == make_run(0xFFu8, 18u64, 0x03u8)
+    assert decode_u128(encode_u128(u128_126_m1).view_of())?.0 == u128_126_m1
+    assert decode_u128(encode_u128(u128_126).view_of())?.0 == u128_126
+    assert decode_u128(encode_u128(u128_127).view_of())?.0 == u128_127
+    assert decode_u128(encode_u128(U128.MAX).view_of())?.0 == U128.MAX
+
+    // i32 / i64 / i128 MIN & MAX + upstream postcard/src/lib.rs negative i128 regression
+    assert std.bytes.eq(encode_i32(std.i32.MIN).view_of(), b"\xFF\xFF\xFF\xFF\x0F")
+    assert std.bytes.eq(encode_i32(std.i32.MAX).view_of(), b"\xFE\xFF\xFF\xFF\x0F")
+    assert encode_i64(std.i64.MIN) == make_run(0xFFu8, 9u64, 0x01u8)
+    assert decode_i64(encode_i64(std.i64.MAX).view_of())?.0 == std.i64.MAX
+    assert encode_i128(I128.MIN) == make_run(0xFFu8, 18u64, 0x03u8)
+    assert decode_i128(encode_i128(I128.MIN).view_of())?.0 == I128.MIN
+    assert decode_i128(encode_i128(I128.MAX).view_of())?.0 == I128.MAX
+
+    // `-19490127978232325886905073712831_i128` == hi: 0xFFFF_FC15_6F6F_723A, lo: 0x0407_B24B_43F9_C141
+    let big_neg: I128 = I128.from_halves(0xFFFF_FC15_6F6F_723Au64, 0x0407_B24B_43F9_C141u64)
+    assert decode_i128(encode_i128(big_neg).view_of())?.0 == big_neg
+
+    // Little-endian 7-bit group order check from `wire.rs::varint_little_endian_groups`
+    let v: u32 = 0x2Au32 | (0x55u32 << 7u32) | (0x13u32 << 14u32)
+    let enc_g: Vec<u8> = encode_u32(v)
+    assert std.bytes.eq(enc_g.view_of(), b"\xAA\xD5\x13")
+    assert decode_u32(enc_g.view_of())?.0 == v
+}
+
+test "varint: overflow, too-long rejection, and non-canonical acceptance within max len" {
+    // Overflow on final byte
+    assert (try decode_u16(b"\xFF\xFF\x04")) == .Err(PostcardError.BadVarint { at: 2u64 })
+    assert (try decode_u16(b"\xFF\xFF\x07")) == .Err(PostcardError.BadVarint { at: 2u64 })
+    assert (try decode_u32(b"\xFF\xFF\xFF\xFF\x10")) == .Err(PostcardError.BadVarint { at: 4u64 })
+    assert (try decode_u32(b"\xFF\xFF\xFF\xFF\x1F")) == .Err(PostcardError.BadVarint { at: 4u64 })
+    let u64_bad: Vec<u8> = make_run(0xFFu8, 9u64, 0x02u8)
+    assert (try decode_u64(u64_bad.view_of())) == .Err(PostcardError.BadVarint { at: 9u64 })
+    let u128_bad: Vec<u8> = make_run(0xFFu8, 18u64, 0x04u8)
+    assert (try decode_u128(u128_bad.view_of())) == .Err(PostcardError.BadVarint { at: 18u64 })
+
+    // Too many continuation bytes
+    assert (try decode_u16(b"\x80\x80\x80\x00")) == .Err(PostcardError.BadVarint { at: 2u64 })
+    assert (try decode_u16(b"\xFF\xFF\x83\x00")) == .Err(PostcardError.BadVarint { at: 2u64 })
+    assert (try decode_u32(b"\x80\x80\x80\x80\x80\x00")) == .Err(PostcardError.BadVarint { at: 4u64 })
+    let u64_long: Vec<u8> = make_run(0x80u8, 10u64, 0x00u8)
+    assert (try decode_u64(u64_long.view_of())) == .Err(PostcardError.BadVarint { at: 9u64 })
+    let u128_long: Vec<u8> = make_run(0x80u8, 19u64, 0x00u8)
+    assert (try decode_u128(u128_long.view_of())) == .Err(PostcardError.BadVarint { at: 18u64 })
+
+    // Non-canonical within max_len accepted (matching `atom.varint.decode.non-canonical`)
+    assert decode_u16(b"\x80\x00")? == (0u16, 2u64)
+    assert decode_u16(b"\x80\x80\x00")? == (0u16, 3u64)
+    assert decode_u16(b"\x81\x80\x00")? == (1u16, 3u64)
+
+    // Truncated varints fail with UnexpectedEof
+    assert (try decode_u16(b"")) == .Err(PostcardError.UnexpectedEof { at: 0u64 })
+    assert (try decode_u16(b"\x80")) == .Err(PostcardError.UnexpectedEof { at: 1u64 })
+    assert (try decode_u32(b"\xFF\xFF")) == .Err(PostcardError.UnexpectedEof { at: 2u64 })
+    assert (try decode_u64(b"\x80")) == .Err(PostcardError.UnexpectedEof { at: 1u64 })
+    assert (try decode_u128(b"\x80")) == .Err(PostcardError.UnexpectedEof { at: 1u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Floats, chars, strings, bytes, options, fixint, and composites
+// ---------------------------------------------------------------------------
+
+test "wire: f32 and f64 little-endian IEEE 754 bit-exact roundtrip including NaN payloads" {
+    let f32_spec: f32 = std.f32.from_bits(0xc200_0600u32)
+    let b32: Vec<u8> = to_stdvec(f32_spec)?
+    assert std.bytes.eq(b32.view_of(), b"\x00\x06\x00\xC2")
+    assert from_bytes_exact<f32>(b32.view_of())?.to_bits() == 0xc200_0600u32
+
+    let f64_spec: f64 = -32.005859375
+    let b64: Vec<u8> = to_stdvec(f64_spec)?
+    assert std.bytes.eq(b64.view_of(), b"\x00\x00\x00\x00\xC0\x00\x40\xC0")
+    assert from_bytes_exact<f64>(b64.view_of())?.to_bits() == f64_spec.to_bits()
+
+    for bits in [
+        0x0000_0000u32,
+        0x8000_0000u32,
+        0x0000_0001u32,
+        0x7F80_0000u32,
+        0x7F80_0001u32,
+        0x7FC0_0001u32,
+        0xFFFF_FFFFu32,
+    ] {
+        let v: f32 = std.f32.from_bits(bits)
+        let enc: Vec<u8> = to_stdvec(v)?
+        assert from_bytes_exact<f32>(enc.view_of())?.to_bits() == bits
+    }
+
+    for bits in [
+        0x0000_0000_0000_0000u64,
+        0x8000_0000_0000_0000u64,
+        0x0000_0000_0000_0001u64,
+        0x7FF0_0000_0000_0000u64,
+        0x7FF0_0000_0000_0001u64,
+        0x7FF8_0000_0000_0001u64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ] {
+        let v: f64 = std.f64.from_bits(bits)
+        let enc: Vec<u8> = to_stdvec(v)?
+        assert from_bytes_exact<f64>(enc.view_of())?.to_bits() == bits
+    }
+
+    assert (try from_bytes<f32>(b"\x00\x00\x00")) == .Err(PostcardError.UnexpectedEof { at: 0u64 })
+    assert (try from_bytes<f64>(b"\x00\x00\x00\x00\x00\x00\x00")) == .Err(PostcardError.UnexpectedEof { at: 0u64 })
+}
+
+test "wire: char UTF-8 scalar encoding and strict rejection" {
+    // 'z' (1B), '¢' (2B), '€' (3B), '𐍈' (4B), '🥺' (4B), '🦀' (4B)
+    let ser: Serializer = Serializer.new()
+    ser.write_char(0x7Au32)?
+    assert std.bytes.eq(ser.as_bytes(), b"\x01\x7A")
+
+    ser.clear()
+    ser.write_char(0xA2u32)?
+    assert std.bytes.eq(ser.as_bytes(), b"\x02\xC2\xA2")
+
+    ser.clear()
+    ser.write_char(0x20ACu32)?
+    assert std.bytes.eq(ser.as_bytes(), b"\x03\xE2\x82\xAC")
+
+    ser.clear()
+    ser.write_char(0x10348u32)?
+    assert std.bytes.eq(ser.as_bytes(), b"\x04\xF0\x90\x8D\x88")
+
+    ser.clear()
+    ser.write_char(0x1F97Au32)?
+    assert std.bytes.eq(ser.as_bytes(), b"\x04\xF0\x9F\xA5\xBA")
+
+    ser.clear()
+    ser.write_char(0x1F980u32)?
+    let crab_de: Deserializer = Deserializer.new(ser.as_bytes())
+    assert crab_de.read_char()? == 0x1F980u32 && crab_de.is_empty()
+
+    // Invalid scalars on write
+    assert (try { ser.write_char(0xD800u32)? }) == .Err(PostcardError.InvalidChar { codepoint: 0xD800u32 })
+    assert (try { ser.write_char(0xDFFFu32)? }) == .Err(PostcardError.InvalidChar { codepoint: 0xDFFFu32 })
+    assert (try { ser.write_char(0x110000u32)? }) == .Err(PostcardError.InvalidChar { codepoint: 0x110000u32 })
+
+    // Invalid wire encodings on read
+    let bad_chars: Vec<Vec<u8>> = [
+        b"\x05\xF0\x9F\xA6\x80\x00".to_vec(),
+        b"\x00".to_vec(),
+        b"\x02ab".to_vec(),
+        b"\x04a\xC3\x9Fb".to_vec(),
+        b"\x01\xFF".to_vec(),
+    ]
+    for bad in bad_chars {
+        let d: Deserializer = Deserializer.new(bad.view_of())
+        let res = try d.read_char()
+        assert res.is_err()
+        match res {
+            .Err(PostcardError.BadChar { .. }) => {},
+            _ => assert false,
+        }
+    }
+    // Truncated char fails UnexpectedEof
+    let d_trunc: Deserializer = Deserializer.new(b"\x02\xC3")
+    assert (try d_trunc.read_char()) == .Err(PostcardError.UnexpectedEof { at: 1u64 })
+}
+
+test "wire: strings, bytes, options, fixint, and DecodeLimits anti-OOM" {
+    let enc_s: Vec<u8> = to_stdvec("hElLo")?
+    assert std.bytes.eq(enc_s.view_of(), b"\x05hElLo")
+    assert from_bytes_exact<str>(enc_s.view_of())? == "hElLo"
+
+    // 200-byte string uses 2-byte varint length [0xC8, 0x01]
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    for _ in 0u64..200u64 { long_b.push_byte('x') }
+    let long_s: str = long_b.to_str()?
+    let enc_long: Vec<u8> = to_stdvec(long_s.clone())?
+    assert enc_long.len() == 202u64 && enc_long[0u64] == 0xC8u8 && enc_long[1u64] == 0x01u8
+    assert from_bytes_exact<str>(enc_long.view_of())? == long_s
+
+    // Invalid UTF-8 rejected (points to exact offending byte offset in wire buffer)
+    assert (try from_bytes<str>(b"\x02\xC3\x28")) == .Err(PostcardError.BadUtf8 { at: 2u64 })
+    assert (try from_bytes<str>(b"\x01\xFF")) == .Err(PostcardError.BadUtf8 { at: 1u64 })
+
+    // Option encoding and strict rejection of 2..=255
+    let none_u16: Option<u16> = .None
+    let some_u16: Option<u16> = .Some(0x80u16)
+    assert std.bytes.eq(to_stdvec(none_u16)?.view_of(), b"\x00")
+    assert std.bytes.eq(to_stdvec(some_u16)?.view_of(), b"\x01\x80\x01")
+    assert from_bytes_exact<Option<u16>>(b"\x00")? == .None
+    assert from_bytes_exact<Option<u16>>(b"\x01\x80\x01")? == .Some(0x80u16)
+    for b in 2u64..256u64 {
+        let arr: [u8; 2] = [b.to_u8(), 0u8]
+        assert (try from_bytes<Option<u8>>(arr)) == .Err(PostcardError.BadOption { at: 0u64, byte: b.to_u8() })
+    }
+
+    // Anti-OOM limits
+    let tiny_limits: DecodeLimits = DecodeLimits {
+        max_bytes_len: 4u64,
+        max_seq_len: 3u64,
+        max_depth: 128u64,
+        max_zsts: 128u64,
+        max_input_len: 1024u64,
+    }
+    assert (try from_bytes_with_limits<str>(b"\x05hello", tiny_limits))
+        == .Err(PostcardError.LimitExceeded { limit: 4u64, actual: 5u64 })
+    assert (try from_bytes_with_limits<Vec<u8>>(b"\x04\x01\x02\x03\x04", tiny_limits))
+        == .Err(PostcardError.LimitExceeded { limit: 3u64, actual: 4u64 })
+
+    // Fixint LE & BE (`postcard/src/fixint.rs`)
+    let fser: Serializer = Serializer.new()
+    fser.write_u16_le(0xABCDu16)
+    fser.write_u16_be(0xABCDu16)
+    fser.write_u32_le(0x1234_5678u32)
+    fser.write_u32_be(0x1234_5678u32)
+    fser.write_u64_le(0x0102_0304_0506_0708u64)
+    fser.write_u64_be(0x0102_0304_0506_0708u64)
+    fser.write_u128_le(U128.from_halves(0xAABB_CCDD_EEFF_0011u64, 0x2233_4455_6677_8899u64))
+    fser.write_i128_be(I128.from_i64(-123456789i64))
+    let fde: Deserializer = Deserializer.new(fser.as_bytes())
+    assert fser.as_bytes()[0u64] == 0xCDu8 && fser.as_bytes()[1u64] == 0xABu8
+    assert fser.as_bytes()[2u64] == 0xABu8 && fser.as_bytes()[3u64] == 0xCDu8
+    assert fde.read_u16_le()? == 0xABCDu16
+    assert fde.read_u16_be()? == 0xABCDu16
+    assert fde.read_u32_le()? == 0x1234_5678u32
+    assert fde.read_u32_be()? == 0x1234_5678u32
+    assert fde.read_u64_le()? == 0x0102_0304_0506_0708u64
+    assert fde.read_u64_be()? == 0x0102_0304_0506_0708u64
+    assert fde.read_u128_le()? == U128.from_halves(0xAABB_CCDD_EEFF_0011u64, 0x2233_4455_6677_8899u64)
+    assert fde.read_i128_be()? == I128.from_i64(-123456789i64)
+    fde.finish()?
+}
+
+test "wire: loopback.rs and composites.rs exact byte vectors" {
+    assert std.bytes.eq(to_stdvec(0xA5C7u16)?.view_of(), b"\xC7\xCB\x02")
+    assert std.bytes.eq(to_stdvec(0xCDAB_3412u32)?.view_of(), b"\x92\xE8\xAC\xED\x0C")
+    assert std.bytes.eq(
+        to_stdvec(0x1234_5678_90AB_CDEFu64)?.view_of(),
+        b"\xEF\x9B\xAF\x85\x89\xCF\x95\x9A\x12",
+    )
+
+    let basic: BasicU8S = BasicU8S {
+        st: 0xABCDu16,
+        ei: 0xFEu8,
+        sf: 0x1234_4321_ABCD_DCBAu64,
+        tt: 0xACAC_ACACu32,
+    }
+    let basic_bytes: Vec<u8> = to_stdvec(basic)?
+    assert std.bytes.eq(
+        basic_bytes.view_of(),
+        b"\xCD\xD7\x02\xFE\xBA\xB9\xB7\xDE\x9A\xE4\x90\x9A\x12\xAC\xD9\xB2\xE5\x0A",
+    )
+    assert from_bytes_exact<BasicU8S>(basic_bytes.view_of())? == basic
+
+    assert std.bytes.eq(to_stdvec(DataEnum.Bib(std.u16.MAX))?.view_of(), b"\x00\xFF\xFF\x03")
+    assert std.bytes.eq(
+        to_stdvec(DataEnum.Bim(std.u64.MAX))?.view_of(),
+        b"\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01",
+    )
+    assert std.bytes.eq(to_stdvec(DataEnum.Bap(std.u8.MAX))?.view_of(), b"\x02\xFF")
+    assert std.bytes.eq(
+        to_stdvec(DataEnum.Kim(EnumStruct { eight: 0xF0u8, sixt: 0xACACu16 }))?.view_of(),
+        b"\x03\xF0\xAC\xD9\x02",
+    )
+    assert std.bytes.eq(
+        to_stdvec(DataEnum.Chi { a: 0x0Fu8, b: 0xC7C7_C7C7u32 })?.view_of(),
+        b"\x04\x0F\xC7\x8F\x9F\xBE\x0C",
+    )
+    assert std.bytes.eq(
+        to_stdvec(DataEnum.Sho(0x6969u16, 0x07u8))?.view_of(),
+        b"\x05\xE9\xD2\x01\x07",
+    )
+    assert from_bytes_exact<DataEnum>(b"\x05\xE9\xD2\x01\x07")? == DataEnum.Sho(0x6969u16, 0x07u8)
+
+    // Tuples & sequences (`composites.rs`)
+    assert std.bytes.eq(to_stdvec((0x12u8, 0xC7A5u16))?.view_of(), b"\x12\xA5\x8F\x03")
+    assert std.bytes.eq(to_stdvec((0x80u16, 2u8, false))?.view_of(), b"\x80\x01\x02\x00")
+    let seq_v: Vec<u16> = [0x80u16, 0x01u16]
+    assert std.bytes.eq(to_stdvec(seq_v)?.view_of(), b"\x02\x80\x01\x01")
+
+    let (got_seq, rest) = take_from_bytes<Vec<u8>>(b"\x02\x07\x08\x09")?
+    assert got_seq == [0x07u8, 0x08u8] && std.bytes.eq(rest, b"\x09")
+    assert (try from_bytes<Vec<u8>>(b"\x03\x07\x08")) == .Err(PostcardError.UnexpectedEof { at: 3u64 })
+}
+
+test "int128: U128 and I128 ordering, bytes, arithmetic, and decimal Show" {
+    assert std.text.show(U128.ZERO) == "0"
+    assert std.text.show(U128.MAX) == "340282366920938463463374607431768211455"
+    assert std.text.show(I128.ZERO) == "0"
+    assert std.text.show(I128.NEG_ONE) == "-1"
+    assert std.text.show(I128.MAX) == "170141183460469231731687303715884105727"
+    assert std.text.show(I128.MIN) == "-170141183460469231731687303715884105728"
+
+    assert I128.MIN < I128.NEG_ONE
+    assert I128.NEG_ONE < I128.ZERO
+    assert I128.ZERO < I128.ONE
+    assert I128.ONE < I128.MAX
+    assert U128.from_le_bytes(U128.from_halves(0x1122u64, 0x3344u64).to_le_bytes()) == U128.from_halves(0x1122u64, 0x3344u64)
+    assert U128.from_be_bytes(U128.from_halves(0x1122u64, 0x3344u64).to_be_bytes()) == U128.from_halves(0x1122u64, 0x3344u64)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget(max_heap_allocs: 0)` proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_deserialize_all(wire: [u8]) -> bool fails { PostcardError } {
+    let d: Deserializer = Deserializer.new(wire)
+    let b: bool = d.read_bool()?
+    let v_u8: u8 = d.read_u8()?
+    let v_i8: i8 = d.read_i8()?
+    let v_u16: u16 = d.read_u16()?
+    let v_i16: i16 = d.read_i16()?
+    let v_u32: u32 = d.read_u32()?
+    let v_i32: i32 = d.read_i32()?
+    let v_u64: u64 = d.read_u64()?
+    let v_i64: i64 = d.read_i64()?
+    let v_u128: U128 = d.read_u128()?
+    let v_i128: I128 = d.read_i128()?
+    let v_f32: f32 = d.read_f32()?
+    let v_f64: f64 = d.read_f64()?
+    let v_ch: u32 = d.read_char()?
+    let v_str_bytes: [u8] = d.read_str_bytes()?
+    let v_raw_bytes: [u8] = d.read_bytes()?
+    let opt_none: bool = d.read_option_tag()?
+    let opt_some: bool = d.read_option_tag()?
+    let opt_val: u32 = d.read_u32()?
+    let var_idx: u32 = d.read_variant_index()?
+    let seq_len: u64 = d.read_seq_len()?
+    d.finish()?
+
+    // Also prove stack varint encoders allocate 0 heap bytes
+    let (eb64, en64) = encode_u64_buf(v_u64)
+    let (eb128, en128) = encode_u128_buf(v_u128)
+    let (dec64, _) = decode_u64(eb64[0u64..en64])?
+    let (dec128, _) = decode_u128(eb128[0u64..en128])?
+
+    b
+        && v_u8 == 0xFEu8
+        && v_i8 == -42i8
+        && v_u16 == 0xA5C7u16
+        && v_i16 == -12345i16
+        && v_u32 == 0xCDAB_3412u32
+        && v_i32 == -987654321i32
+        && v_u64 == 0x1234_5678_90AB_CDEFu64
+        && v_i64 == -500_000_000_000i64
+        && v_u128 == U128.MAX
+        && v_i128 == I128.MIN
+        && v_f32.to_bits() == 0xc200_0600u32
+        && v_f64 == -32.005859375
+        && v_ch == 0x1F980u32
+        && std.bytes.eq(v_str_bytes, b"zero-copy utf8 payload longer than 23 bytes inline sso!")
+        && std.bytes.eq(v_raw_bytes, b"\xDE\xAD\xBE\xEF")
+        && !opt_none
+        && opt_some
+        && opt_val == 777u32
+        && var_idx == 200u32
+        && seq_len == 42u64
+        && dec64 == v_u64
+        && dec128 == v_u128
+}
+
+test "budget: Deserializer and stack varint codecs perform 0 heap allocations" {
+    let ser: Serializer = Serializer.with_capacity(256u64)
+    ser.write_bool(true)
+    ser.write_u8(0xFEu8)
+    ser.write_i8(-42i8)
+    ser.write_u16(0xA5C7u16)
+    ser.write_i16(-12345i16)
+    ser.write_u32(0xCDAB_3412u32)
+    ser.write_i32(-987654321i32)
+    ser.write_u64(0x1234_5678_90AB_CDEFu64)
+    ser.write_i64(-500_000_000_000i64)
+    ser.write_u128(U128.MAX)
+    ser.write_i128(I128.MIN)
+    ser.write_f32(std.f32.from_bits(0xc200_0600u32))
+    ser.write_f64(-32.005859375)
+    ser.write_char(0x1F980u32)?
+    ser.write_str("zero-copy utf8 payload longer than 23 bytes inline sso!")
+    ser.write_bytes(b"\xDE\xAD\xBE\xEF")
+    ser.write_option_none()
+    ser.write_option_some()
+    ser.write_u32(777u32)
+    ser.write_variant_index(200u32)
+    ser.write_seq_len(42u64)
+
+    let wire: Vec<u8> = ser.into_vec()
+    assert zero_alloc_deserialize_all(wire.view_of())?
+}

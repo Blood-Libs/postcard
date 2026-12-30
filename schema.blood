@@ -1,0 +1,1071 @@
+/// Postcard Schema (`SchemaType`), lossless dynamic data model (`DynamicValue`),
+/// schema-driven wire encoding/decoding (`encode_with_schema` / `decode_with_schema`),
+/// and exact `postcard-schema` v3 (FNV-1a-128 + fold + `fmix64`) and legacy v2 (FNV-1a-64)
+/// deterministic schema key hashing.
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// SchemaType — complete Postcard Data Model schema representation
+// ---------------------------------------------------------------------------
+
+/// A named field inside a struct or struct enum variant.
+@derive(Eq, Show)
+pub struct SchemaField {
+    pub name: str
+    pub ty: SchemaType
+}
+
+/// A named variant inside an enum schema.
+@derive(Eq, Show)
+pub struct SchemaVariant {
+    pub name: str
+    pub data: SchemaData
+}
+
+/// Structural payload shape of a `Struct` or an `Enum` variant.
+@derive(Eq, Show)
+pub enum SchemaData {
+    Unit
+    Newtype(Box<SchemaType>)
+    Tuple(Vec<SchemaType>)
+    Struct(Vec<SchemaField>)
+}
+
+/// Complete Postcard Data Model type descriptor (exact parity with `postcard_schema::OwnedDataModelType`).
+@derive(Eq, Show)
+pub enum SchemaType {
+    Bool
+    I8
+    U8
+    I16
+    I32
+    I64
+    I128
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    Char
+    Str { pub max_len: std.Option<u64> }
+    Bytes { pub max_len: std.Option<u64> }
+    Option(Box<SchemaType>)
+    Unit
+    Seq { pub element: Box<SchemaType>, pub max_len: std.Option<u64> }
+    Tuple(Vec<SchemaType>)
+    Map { pub key: Box<SchemaType>, pub val: Box<SchemaType>, pub max_len: std.Option<u64> }
+    Struct { pub name: str, pub data: SchemaData }
+    Enum { pub name: str, pub variants: Vec<SchemaVariant> }
+}
+
+// --- Ergonomic schema constructors ---
+
+pub fn SchemaField.new(name: str, move ty: SchemaType) -> SchemaField {
+    SchemaField { name: name.clone(), ty: move ty }
+}
+
+pub fn SchemaVariant.unit(name: str) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), data: .Unit }
+}
+
+pub fn SchemaVariant.newtype(name: str, move ty: SchemaType) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), data: .Newtype(Box.new(move ty)) }
+}
+
+pub fn SchemaVariant.tuple(name: str, move items: Vec<SchemaType>) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), data: .Tuple(move items) }
+}
+
+pub fn SchemaVariant.struct_variant(name: str, move fields: Vec<SchemaField>) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), data: .Struct(move fields) }
+}
+
+pub fn SchemaType.str_type() -> SchemaType { .Str { max_len: .None } }
+pub fn SchemaType.str_max(max_len: u64) -> SchemaType { .Str { max_len: .Some(max_len) } }
+pub fn SchemaType.bytes_type() -> SchemaType { .Bytes { max_len: .None } }
+pub fn SchemaType.bytes_max(max_len: u64) -> SchemaType { .Bytes { max_len: .Some(max_len) } }
+pub fn SchemaType.option(move inner: SchemaType) -> SchemaType { .Option(Box.new(move inner)) }
+pub fn SchemaType.seq(move element: SchemaType) -> SchemaType {
+    .Seq { element: Box.new(move element), max_len: .None }
+}
+pub fn SchemaType.seq_max(move element: SchemaType, max_len: u64) -> SchemaType {
+    .Seq { element: Box.new(move element), max_len: .Some(max_len) }
+}
+pub fn SchemaType.map(move key: SchemaType, move val: SchemaType) -> SchemaType {
+    .Map { key: Box.new(move key), val: Box.new(move val), max_len: .None }
+}
+pub fn SchemaType.map_max(move key: SchemaType, move val: SchemaType, max_len: u64) -> SchemaType {
+    .Map { key: Box.new(move key), val: Box.new(move val), max_len: .Some(max_len) }
+}
+pub fn SchemaType.tuple(move items: Vec<SchemaType>) -> SchemaType { .Tuple(move items) }
+pub fn SchemaType.unit_struct(name: str) -> SchemaType { .Struct { name: name.clone(), data: .Unit } }
+pub fn SchemaType.newtype_struct(name: str, move inner: SchemaType) -> SchemaType {
+    .Struct { name: name.clone(), data: .Newtype(Box.new(move inner)) }
+}
+pub fn SchemaType.tuple_struct(name: str, move items: Vec<SchemaType>) -> SchemaType {
+    .Struct { name: name.clone(), data: .Tuple(move items) }
+}
+pub fn SchemaType.struct_type(name: str, move fields: Vec<SchemaField>) -> SchemaType {
+    .Struct { name: name.clone(), data: .Struct(move fields) }
+}
+pub fn SchemaType.enum_type(name: str, move variants: Vec<SchemaVariant>) -> SchemaType {
+    .Enum { name: name.clone(), variants: move variants }
+}
+
+// ---------------------------------------------------------------------------
+// DynamicValue — lossless dynamic representation of any Postcard value
+// ---------------------------------------------------------------------------
+
+/// A named field value inside a dynamic struct or struct enum variant.
+@derive(Eq, Show)
+pub struct DynamicField {
+    pub name: str
+    pub value: DynamicValue
+}
+
+/// A key-value entry inside a dynamic Postcard map (supports arbitrary key types).
+@derive(Eq, Show)
+pub struct DynamicEntry {
+    pub key: DynamicValue
+    pub value: DynamicValue
+}
+
+/// Payload carried by a dynamic enum variant.
+@derive(Eq, Show)
+pub enum DynamicVariantValue {
+    Unit
+    Newtype(Box<DynamicValue>)
+    Tuple(Vec<DynamicValue>)
+    Struct(Vec<DynamicField>)
+}
+
+/// Lossless runtime representation of any Postcard Data Model value.
+/// Preserves exact integer widths (including `U128`/`I128`), `Char`, `Bytes`, `Unit`,
+/// `OptNone`/`OptSome` (without null-coalescing ambiguity), tuples, structs, enums, and maps.
+@derive(Eq, Show)
+pub enum DynamicValue {
+    Unit
+    Bool(bool)
+    I8(i8)
+    I16(i16)
+    I32(i32)
+    I64(i64)
+    I128(I128)
+    U8(u8)
+    U16(u16)
+    U32(u32)
+    U64(u64)
+    U128(U128)
+    F32(f32)
+    F64(f64)
+    Char(u32)
+    Str(str)
+    Bytes(Vec<u8>)
+    OptNone
+    OptSome(Box<DynamicValue>)
+    Seq(Vec<DynamicValue>)
+    Tuple(Vec<DynamicValue>)
+    Map(Vec<DynamicEntry>)
+    Struct(Vec<DynamicField>)
+    Enum { pub variant: str, pub value: DynamicVariantValue }
+}
+
+pub fn DynamicField.new(name: str, move value: DynamicValue) -> DynamicField {
+    DynamicField { name: name.clone(), value: move value }
+}
+
+pub fn DynamicEntry.new(move key: DynamicValue, move value: DynamicValue) -> DynamicEntry {
+    DynamicEntry { key: move key, value: move value }
+}
+
+pub fn DynamicValue.opt_none() -> DynamicValue { .OptNone }
+pub fn DynamicValue.opt_some(move v: DynamicValue) -> DynamicValue { .OptSome(Box.new(move v)) }
+pub fn DynamicValue.enum_unit(variant: str) -> DynamicValue {
+    .Enum { variant: variant.clone(), value: .Unit }
+}
+pub fn DynamicValue.enum_newtype(variant: str, move v: DynamicValue) -> DynamicValue {
+    .Enum { variant: variant.clone(), value: .Newtype(Box.new(move v)) }
+}
+pub fn DynamicValue.enum_tuple(variant: str, move items: Vec<DynamicValue>) -> DynamicValue {
+    .Enum { variant: variant.clone(), value: .Tuple(move items) }
+}
+pub fn DynamicValue.enum_struct(variant: str, move fields: Vec<DynamicField>) -> DynamicValue {
+    .Enum { variant: variant.clone(), value: .Struct(move fields) }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-driven encoding (`encode_with_schema`)
+// ---------------------------------------------------------------------------
+
+/// Encode `value` into Postcard wire bytes according to `schema` using default safety limits.
+pub fn encode_with_schema(schema: SchemaType, value: DynamicValue) -> Vec<u8> fails { PostcardError } {
+    encode_with_schema_limits(schema, value, DecodeLimits.default())?
+}
+
+/// Encode `value` into Postcard wire bytes according to `schema` with explicit `limits` (`max_depth`).
+pub fn encode_with_schema_limits(
+    schema: SchemaType,
+    value: DynamicValue,
+    limits: DecodeLimits,
+) -> Vec<u8> fails { PostcardError } {
+    let ser: Serializer = Serializer.new()
+    encode_schema_into(schema, value, mut ser, limits.max_depth)?
+    ser.into_vec()
+}
+
+/// Encode `value` according to `schema` directly into an existing [[Serializer]].
+pub fn encode_schema_into(
+    schema: SchemaType,
+    value: DynamicValue,
+    mut ser: Serializer,
+    depth_left: u64,
+) fails { PostcardError } {
+    if depth_left == 0u64 {
+        fail PostcardError.LimitExceeded { limit: 0u64, actual: 1u64 }
+    }
+    let next_depth: u64 = depth_left - 1u64
+    match schema {
+        .Unit => match value {
+            .Unit => ser.write_unit(),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Bool => match value {
+            .Bool(b) => ser.write_bool(b),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .I8 => match value {
+            .I8(v) => ser.write_i8(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .I16 => match value {
+            .I16(v) => ser.write_i16(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .I32 => match value {
+            .I32(v) => ser.write_i32(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .I64 => match value {
+            .I64(v) => ser.write_i64(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .I128 => match value {
+            .I128(v) => ser.write_i128(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .U8 => match value {
+            .U8(v) => ser.write_u8(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .U16 => match value {
+            .U16(v) => ser.write_u16(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .U32 => match value {
+            .U32(v) => ser.write_u32(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .U64 => match value {
+            .U64(v) => ser.write_u64(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .U128 => match value {
+            .U128(v) => ser.write_u128(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .F32 => match value {
+            .F32(v) => ser.write_f32(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .F64 => match value {
+            .F64(v) => ser.write_f64(v),
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Char => match value {
+            .Char(cp) => ser.write_char(cp)?,
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Str { max_len } => match value {
+            .Str(s) => {
+                if max_len is .Some(lim) {
+                    if s.len() > lim {
+                        fail PostcardError.LimitExceeded { limit: lim, actual: s.len() }
+                    }
+                }
+                ser.write_str(s)
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Bytes { max_len } => match value {
+            .Bytes(bs) => {
+                if max_len is .Some(lim) {
+                    if bs.len() > lim {
+                        fail PostcardError.LimitExceeded { limit: lim, actual: bs.len() }
+                    }
+                }
+                ser.write_bytes(bs.view_of())
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Option(inner_ty) => match value {
+            .OptNone => ser.write_option_none(),
+            .OptSome(inner_val) => {
+                ser.write_option_some()
+                encode_schema_into(inner_ty.view(), inner_val.view(), mut ser, next_depth)?
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Seq { element, max_len } => match value {
+            .Seq(items) => {
+                let n: u64 = items.len()
+                if max_len is .Some(lim) {
+                    if n > lim {
+                        fail PostcardError.LimitExceeded { limit: lim, actual: n }
+                    }
+                }
+                ser.write_seq_len(n)
+                for item in items {
+                    encode_schema_into(element.view(), item, mut ser, next_depth)?
+                }
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Tuple(tys) => match value {
+            .Tuple(items) => encode_tuple_items(tys, items, mut ser, next_depth)?,
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Map { key, val, max_len } => match value {
+            .Map(entries) => {
+                let n: u64 = entries.len()
+                if max_len is .Some(lim) {
+                    if n > lim {
+                        fail PostcardError.LimitExceeded { limit: lim, actual: n }
+                    }
+                }
+                ser.write_map_len(n)
+                for entry in entries {
+                    encode_schema_into(key.view(), entry.key, mut ser, next_depth)?
+                    encode_schema_into(val.view(), entry.value, mut ser, next_depth)?
+                }
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+        .Struct { data, .. } => match data {
+            .Unit => match value {
+                .Unit => ser.write_unit(),
+                _ => fail PostcardError.SchemaMismatch,
+            },
+            .Newtype(inner_ty) => encode_schema_into(inner_ty.view(), value, mut ser, next_depth)?,
+            .Tuple(tys) => match value {
+                .Tuple(items) => encode_tuple_items(tys, items, mut ser, next_depth)?,
+                _ => fail PostcardError.SchemaMismatch,
+            },
+            .Struct(fields) => match value {
+                .Struct(vfields) => encode_struct_fields(fields, vfields, mut ser, next_depth)?,
+                _ => fail PostcardError.SchemaMismatch,
+            },
+        },
+        .Enum { variants, .. } => match value {
+            .Enum { variant, value: ev } => {
+                let found_idx: std.Option<u64> = .None
+                for i in 0u64..variants.len() {
+                    if variants[i].name == variant {
+                        found_idx = .Some(i)
+                        break
+                    }
+                }
+                let idx: u64 = match found_idx {
+                    .Some(i) => i,
+                    .None => fail PostcardError.SchemaMismatch,
+                }
+                if idx > std.u32.MAX.to_u64() {
+                    fail PostcardError.SchemaMismatch
+                }
+                ser.write_variant_index(idx.to_u32())
+                match variants[idx].data {
+                    .Unit => match ev {
+                        .Unit => {},
+                        _ => fail PostcardError.SchemaMismatch,
+                    },
+                    .Newtype(inner_ty) => match ev {
+                        .Newtype(inner_val) => encode_schema_into(inner_ty.view(), inner_val.view(), mut ser, next_depth)?,
+                        _ => fail PostcardError.SchemaMismatch,
+                    },
+                    .Tuple(tys) => match ev {
+                        .Tuple(items) => encode_tuple_items(tys, items, mut ser, next_depth)?,
+                        _ => fail PostcardError.SchemaMismatch,
+                    },
+                    .Struct(fields) => match ev {
+                        .Struct(vfields) => encode_struct_fields(fields, vfields, mut ser, next_depth)?,
+                        _ => fail PostcardError.SchemaMismatch,
+                    },
+                }
+            },
+            _ => fail PostcardError.SchemaMismatch,
+        },
+    }
+}
+
+priv fn encode_tuple_items(
+    tys: [SchemaType],
+    items: [DynamicValue],
+    mut ser: Serializer,
+    depth_left: u64,
+) fails { PostcardError } {
+    if items.len() != tys.len() {
+        fail PostcardError.SchemaMismatch
+    }
+    for i in 0u64..tys.len() {
+        encode_schema_into(tys[i], items[i], mut ser, depth_left)?
+    }
+}
+
+priv fn encode_struct_fields(
+    schema_fields: [SchemaField],
+    val_fields: [DynamicField],
+    mut ser: Serializer,
+    depth_left: u64,
+) fails { PostcardError } {
+    if val_fields.len() != schema_fields.len() {
+        fail PostcardError.SchemaMismatch
+    }
+    for i in 0u64..schema_fields.len() {
+        let sf: view SchemaField = schema_fields[i]
+        // Fast path: field at matching index; fallback linear scan by name.
+        if val_fields[i].name == sf.name {
+            encode_schema_into(sf.ty, val_fields[i].value, mut ser, depth_left)?
+        } else {
+            let found: std.Option<u64> = .None
+            for j in 0u64..val_fields.len() {
+                if val_fields[j].name == sf.name {
+                    found = .Some(j)
+                    break
+                }
+            }
+            match found {
+                .Some(j) => encode_schema_into(sf.ty, val_fields[j].value, mut ser, depth_left)?,
+                .None => fail PostcardError.SchemaMismatch,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-driven decoding (`decode_with_schema`)
+// ---------------------------------------------------------------------------
+
+/// Internal budget tracker for dynamic schema decoding (depth + cumulative ZST element count).
+@derive(Copy)
+priv struct DynBudget {
+    pub depth_left: u64
+    pub zsts_left: u64
+}
+
+/// Decode Postcard wire bytes into a [[DynamicValue]] according to `schema` using default safety limits.
+pub fn decode_with_schema(schema: SchemaType, data: [u8]) -> DynamicValue fails { PostcardError } {
+    decode_with_schema_limits(schema, data, DecodeLimits.default())?
+}
+
+/// Decode Postcard wire bytes into a [[DynamicValue]] according to `schema` with explicit [[DecodeLimits]].
+pub fn decode_with_schema_limits(
+    schema: SchemaType,
+    data: [u8],
+    limits: DecodeLimits,
+) -> DynamicValue fails { PostcardError } {
+    if data.len() > limits.max_input_len {
+        fail PostcardError.LimitExceeded { limit: limits.max_input_len, actual: data.len() }
+    }
+    let de: Deserializer = Deserializer.with_limits(data, limits)
+    let budget: DynBudget = DynBudget { depth_left: limits.max_depth, zsts_left: limits.max_zsts }
+    decode_schema_from(schema, mut de, mut budget)?
+}
+
+/// Decode one [[DynamicValue]] from `data` according to `schema`, returning `(value, remaining_slice)`.
+pub fn take_with_schema(
+    schema: SchemaType,
+    data: [u8],
+) -> (DynamicValue, [u8]) from { data } fails { PostcardError } {
+    let limits: DecodeLimits = DecodeLimits.default()
+    if data.len() > limits.max_input_len {
+        fail PostcardError.LimitExceeded { limit: limits.max_input_len, actual: data.len() }
+    }
+    let de: Deserializer = Deserializer.with_limits(data, limits)
+    let budget: DynBudget = DynBudget { depth_left: limits.max_depth, zsts_left: limits.max_zsts }
+    let val: DynamicValue = decode_schema_from(schema, mut de, mut budget)?
+    (move val, de.remaining_bytes())
+}
+
+priv fn decode_schema_from(
+    schema: SchemaType,
+    mut de: Deserializer,
+    mut budget: DynBudget,
+) -> DynamicValue from {} fails { PostcardError } {
+    if budget.depth_left == 0u64 {
+        fail PostcardError.LimitExceeded { limit: de.limits().max_depth, actual: de.limits().max_depth + 1u64 }
+    }
+    budget.depth_left -= 1u64
+    let result: DynamicValue = decode_schema_inner(schema, mut de, mut budget)?
+    budget.depth_left += 1u64
+    result
+}
+
+priv fn decode_schema_inner(
+    schema: SchemaType,
+    mut de: Deserializer,
+    mut budget: DynBudget,
+) -> DynamicValue from {} fails { PostcardError } {
+    match schema {
+        .Unit => .Unit,
+        .Bool => .Bool(de.read_bool()?),
+        .I8 => .I8(de.read_i8()?),
+        .I16 => .I16(de.read_i16()?),
+        .I32 => .I32(de.read_i32()?),
+        .I64 => .I64(de.read_i64()?),
+        .I128 => .I128(de.read_i128()?),
+        .U8 => .U8(de.read_u8()?),
+        .U16 => .U16(de.read_u16()?),
+        .U32 => .U32(de.read_u32()?),
+        .U64 => .U64(de.read_u64()?),
+        .U128 => .U128(de.read_u128()?),
+        .F32 => .F32(de.read_f32()?),
+        .F64 => .F64(de.read_f64()?),
+        .Char => .Char(de.read_char()?),
+        .Str { max_len } => {
+            let s: str = de.read_str()?
+            if max_len is .Some(lim) {
+                if s.len() > lim {
+                    fail PostcardError.LimitExceeded { limit: lim, actual: s.len() }
+                }
+            }
+            .Str(move s)
+        },
+        .Bytes { max_len } => {
+            let bs: [u8] = de.read_bytes()?
+            if max_len is .Some(lim) {
+                if bs.len() > lim {
+                    fail PostcardError.LimitExceeded { limit: lim, actual: bs.len() }
+                }
+            }
+            .Bytes(bs.to_vec())
+        },
+        .Option(inner_ty) => {
+            if de.read_option_tag()? {
+                let v: DynamicValue = decode_schema_from(inner_ty.view(), mut de, mut budget)?
+                .OptSome(Box.new(move v))
+            } else {
+                .OptNone
+            }
+        },
+        .Seq { element, max_len } => {
+            let len: u64 = de.read_seq_len()?
+            if max_len is .Some(lim) {
+                if len > lim {
+                    fail PostcardError.LimitExceeded { limit: lim, actual: len }
+                }
+            }
+            let rem: u64 = de.remaining()
+            let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= budget.zsts_left { len } else { rem }
+            let items: Vec<DynamicValue> = Vec.with_capacity<DynamicValue>(cap)
+            for _ in 0u64..len {
+                let before: u64 = de.pos()
+                let item: DynamicValue = decode_schema_from(element.view(), mut de, mut budget)?
+                if de.pos() == before {
+                    if budget.zsts_left == 0u64 {
+                        fail PostcardError.LimitExceeded {
+                            limit: de.limits().max_zsts,
+                            actual: de.limits().max_zsts + 1u64,
+                        }
+                    }
+                    budget.zsts_left -= 1u64
+                }
+                items.push(move item)
+            }
+            .Seq(move items)
+        },
+        .Tuple(tys) => .Tuple(decode_tuple_items(tys, mut de, mut budget)?),
+        .Map { key, val, max_len } => {
+            let len: u64 = de.read_map_len()?
+            if max_len is .Some(lim) {
+                if len > lim {
+                    fail PostcardError.LimitExceeded { limit: lim, actual: len }
+                }
+            }
+            let rem: u64 = de.remaining()
+            let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= budget.zsts_left { len } else { rem }
+            let entries: Vec<DynamicEntry> = Vec.with_capacity<DynamicEntry>(cap)
+            for _ in 0u64..len {
+                let before: u64 = de.pos()
+                let k: DynamicValue = decode_schema_from(key.view(), mut de, mut budget)?
+                let v: DynamicValue = decode_schema_from(val.view(), mut de, mut budget)?
+                if de.pos() == before {
+                    if budget.zsts_left == 0u64 {
+                        fail PostcardError.LimitExceeded {
+                            limit: de.limits().max_zsts,
+                            actual: de.limits().max_zsts + 1u64,
+                        }
+                    }
+                    budget.zsts_left -= 1u64
+                }
+                entries.push(DynamicEntry { key: move k, value: move v })
+            }
+            .Map(move entries)
+        },
+        .Struct { data, .. } => match data {
+            .Unit => .Unit,
+            .Newtype(inner_ty) => decode_schema_from(inner_ty.view(), mut de, mut budget)?,
+            .Tuple(tys) => .Tuple(decode_tuple_items(tys, mut de, mut budget)?),
+            .Struct(fields) => .Struct(decode_struct_fields(fields, mut de, mut budget)?),
+        },
+        .Enum { variants, .. } => {
+            let disc: u32 = de.read_variant_index()?
+            let idx: u64 = disc.to_u64()
+            if idx >= variants.len() {
+                fail PostcardError.InvalidVariant { index: disc }
+            }
+            let v: view SchemaVariant = variants[idx]
+            let payload: DynamicVariantValue = match v.data {
+                .Unit => .Unit,
+                .Newtype(inner_ty) => {
+                    let inner_val: DynamicValue = decode_schema_from(inner_ty.view(), mut de, mut budget)?
+                    .Newtype(Box.new(move inner_val))
+                },
+                .Tuple(tys) => .Tuple(decode_tuple_items(tys, mut de, mut budget)?),
+                .Struct(fields) => .Struct(decode_struct_fields(fields, mut de, mut budget)?),
+            }
+            .Enum { variant: v.name.clone(), value: move payload }
+        },
+    }
+}
+
+priv fn decode_tuple_items(
+    tys: [SchemaType],
+    mut de: Deserializer,
+    mut budget: DynBudget,
+) -> Vec<DynamicValue> from {} fails { PostcardError } {
+    let out: Vec<DynamicValue> = Vec.with_capacity<DynamicValue>(tys.len())
+    for i in 0u64..tys.len() {
+        out.push(decode_schema_from(tys[i], mut de, mut budget)?)
+    }
+    out
+}
+
+priv fn decode_struct_fields(
+    fields: [SchemaField],
+    mut de: Deserializer,
+    mut budget: DynBudget,
+) -> Vec<DynamicField> from {} fails { PostcardError } {
+    let out: Vec<DynamicField> = Vec.with_capacity<DynamicField>(fields.len())
+    for i in 0u64..fields.len() {
+        let f: view SchemaField = fields[i]
+        let val: DynamicValue = decode_schema_from(f.ty, mut de, mut budget)?
+        out.push(DynamicField { name: f.name.clone(), value: move val })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Schema Key Hashing — `postcard-schema` v3 (FNV-1a-128 + fold + fmix64)
+// and legacy v2 (`postcard-schema` 0.2 / `postcard-schema-ng` 0.4 FNV-1a-64)
+// ---------------------------------------------------------------------------
+
+/// Options controlling what `compute_schema_key_v3` / `v2` include in the hash.
+@derive(Copy, Eq, Show)
+pub struct SchemaHashOptions {
+    /// Include struct field and enum variant names (`true` by default).
+    pub names: bool = true
+    /// Include maximum lengths of strings, byte arrays, sequences, and maps (`false` by default).
+    pub max_len: bool = false
+}
+
+pub fn SchemaHashOptions.default() -> SchemaHashOptions {
+    SchemaHashOptions { names: true, max_len: false }
+}
+
+/// An item hashed into a Postcard schema key (a path/method string or a type schema).
+@derive(Eq, Show)
+pub enum SchemaKeyItem {
+    Str(str)
+    Schema(SchemaType)
+}
+
+// --- Postcard Schema Key v3 (exact match with `postcard-schema` v0.5) ---
+
+priv const FNV128_BASIS: U128 = U128 { hi: 0x6c62_272e_07bb_0142u64, lo: 0x62b8_2175_6295_c58du64 }
+priv const FNV128_PRIME: U128 = U128 { hi: 0x0000_0000_0100_0000u64, lo: 0x0000_0000_0000_013bu64 }
+
+priv const V3_ITEM_STRING: u8 = 0x00u8
+priv const V3_ITEM_SCHEMA: u8 = 0x01u8
+
+priv const V3_TAG_BOOL: u8 = 0x00u8
+priv const V3_TAG_I8: u8 = 0x01u8
+priv const V3_TAG_U8: u8 = 0x02u8
+priv const V3_TAG_I16: u8 = 0x03u8
+priv const V3_TAG_I32: u8 = 0x04u8
+priv const V3_TAG_I64: u8 = 0x05u8
+priv const V3_TAG_I128: u8 = 0x06u8
+priv const V3_TAG_U16: u8 = 0x07u8
+priv const V3_TAG_U32: u8 = 0x08u8
+priv const V3_TAG_U64: u8 = 0x09u8
+priv const V3_TAG_U128: u8 = 0x0Au8
+priv const V3_TAG_F32: u8 = 0x0Bu8
+priv const V3_TAG_F64: u8 = 0x0Cu8
+priv const V3_TAG_CHAR: u8 = 0x0Du8
+priv const V3_TAG_STRING: u8 = 0x0Eu8
+priv const V3_TAG_UNIT: u8 = 0x0Fu8
+priv const V3_TAG_OPTION: u8 = 0x10u8
+priv const V3_TAG_SEQUENCE: u8 = 0x11u8
+priv const V3_TAG_AGGREGATE: u8 = 0x12u8
+priv const V3_TAG_TAGGED_UNION: u8 = 0x13u8
+
+priv const V3_NONE: u8 = 0x00u8
+priv const V3_SOME: u8 = 0x01u8
+
+@inline
+priv fn fnv128_byte(s: U128, b: u8) -> U128 {
+    U128.wrapping_mul(U128 { lo: s.lo ^ b.to_u64(), hi: s.hi }, FNV128_PRIME)
+}
+
+@inline
+priv fn fnv128_bytes(s_in: U128, data: [u8]) -> U128 {
+    let s: U128 = s_in
+    for i in 0u64..data.len() {
+        s = fnv128_byte(s, data[i])
+    }
+    s
+}
+
+/// Compute raw 128-bit FNV-1a over `data` (used by `postcard-schema` v3).
+pub fn fnv1a_128(data: [u8]) -> U128 {
+    fnv128_bytes(FNV128_BASIS, data)
+}
+
+@inline
+priv fn fnv128_varint(s_in: U128, n_in: u64) -> U128 {
+    let s: U128 = s_in
+    let v: u64 = n_in
+    while v >= 0x80u64 {
+        s = fnv128_byte(s, (v & 0x7Fu64).to_u8() | 0x80u8)
+        v = v >> 7u64
+    }
+    fnv128_byte(s, v.to_u8())
+}
+
+@inline
+priv fn fnv128_str(s_in: U128, text: str) -> U128 {
+    let s: U128 = fnv128_varint(s_in, text.len())
+    fnv128_bytes(s, text)
+}
+
+@inline
+priv fn fnv128_max_len(s: U128, opt: SchemaHashOptions, max_len: std.Option<u64>) -> U128 {
+    if !opt.max_len { return s }
+    match max_len {
+        .None => fnv128_byte(s, V3_NONE),
+        .Some(n) => fnv128_varint(fnv128_byte(s, V3_SOME), n),
+    }
+}
+
+@inline
+priv fn fnv128_opt_name(s: U128, opt: SchemaHashOptions, name: std.Option<str>) -> U128 {
+    if !opt.names { return s }
+    match name {
+        .None => fnv128_byte(s, V3_NONE),
+        .Some(text) => fnv128_str(fnv128_byte(s, V3_SOME), text),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv128_finish_u64(s: U128) -> u64 {
+    let k: u64 = s.lo ^ s.hi
+    k = k ^ (k >> 33u64)
+    k = k * 0xff51_afd7_ed55_8ccdu64
+    k = k ^ (k >> 33u64)
+    k = k * 0xc4ce_b9fe_1a85_ec53u64
+    k ^ (k >> 33u64)
+}
+
+@inline
+priv fn u64_to_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+priv fn v3_hash_ty(opt: SchemaHashOptions, s_in: U128, ty: SchemaType) -> U128 {
+    match ty {
+        .Bool => fnv128_byte(s_in, V3_TAG_BOOL),
+        .I8 => fnv128_byte(s_in, V3_TAG_I8),
+        .U8 => fnv128_byte(s_in, V3_TAG_U8),
+        .I16 => fnv128_byte(s_in, V3_TAG_I16),
+        .I32 => fnv128_byte(s_in, V3_TAG_I32),
+        .I64 => fnv128_byte(s_in, V3_TAG_I64),
+        .I128 => fnv128_byte(s_in, V3_TAG_I128),
+        .U16 => fnv128_byte(s_in, V3_TAG_U16),
+        .U32 => fnv128_byte(s_in, V3_TAG_U32),
+        .U64 => fnv128_byte(s_in, V3_TAG_U64),
+        .U128 => fnv128_byte(s_in, V3_TAG_U128),
+        .F32 => fnv128_byte(s_in, V3_TAG_F32),
+        .F64 => fnv128_byte(s_in, V3_TAG_F64),
+        .Char => fnv128_byte(s_in, V3_TAG_CHAR),
+        .Unit => fnv128_byte(s_in, V3_TAG_UNIT),
+        .Str { max_len } => fnv128_max_len(fnv128_byte(s_in, V3_TAG_STRING), opt, max_len),
+        .Bytes { max_len } => {
+            let s: U128 = fnv128_max_len(fnv128_byte(s_in, V3_TAG_SEQUENCE), opt, max_len)
+            fnv128_byte(s, V3_TAG_U8)
+        },
+        .Option(inner) => v3_hash_ty(opt, fnv128_byte(s_in, V3_TAG_OPTION), inner.view()),
+        .Seq { element, max_len } => {
+            let s: U128 = fnv128_max_len(fnv128_byte(s_in, V3_TAG_SEQUENCE), opt, max_len)
+            v3_hash_ty(opt, s, element.view())
+        },
+        .Tuple(ts) => {
+            let s: U128 = fnv128_varint(fnv128_byte(s_in, V3_TAG_AGGREGATE), ts.len())
+            for i in 0u64..ts.len() {
+                s = v3_hash_ty(opt, fnv128_opt_name(s, opt, .None), ts[i])
+            }
+            s
+        },
+        .Map { key, val, max_len } => {
+            let s: U128 = fnv128_max_len(fnv128_byte(s_in, V3_TAG_SEQUENCE), opt, max_len)
+            s = fnv128_varint(fnv128_byte(s, V3_TAG_AGGREGATE), 2u64)
+            s = v3_hash_ty(opt, fnv128_opt_name(s, opt, .None), key.view())
+            v3_hash_ty(opt, fnv128_opt_name(s, opt, .None), val.view())
+        },
+        .Struct { data, .. } => v3_hash_data(opt, s_in, data),
+        .Enum { variants, .. } => {
+            let s: U128 = fnv128_varint(fnv128_byte(s_in, V3_TAG_TAGGED_UNION), variants.len())
+            for i in 0u64..variants.len() {
+                let v: view SchemaVariant = variants[i]
+                let sn: U128 = fnv128_opt_name(s, opt, .Some(v.name.clone()))
+                s = v3_hash_data(opt, sn, v.data)
+            }
+            s
+        },
+    }
+}
+
+priv fn v3_hash_data(opt: SchemaHashOptions, s_in: U128, data: SchemaData) -> U128 {
+    match data {
+        .Unit => fnv128_byte(s_in, V3_TAG_UNIT),
+        .Newtype(inner) => v3_hash_ty(opt, s_in, inner.view()),
+        .Tuple(ts) => {
+            let s: U128 = fnv128_varint(fnv128_byte(s_in, V3_TAG_AGGREGATE), ts.len())
+            for i in 0u64..ts.len() {
+                s = v3_hash_ty(opt, fnv128_opt_name(s, opt, .None), ts[i])
+            }
+            s
+        },
+        .Struct(fields) => {
+            let s: U128 = fnv128_varint(fnv128_byte(s_in, V3_TAG_AGGREGATE), fields.len())
+            for i in 0u64..fields.len() {
+                let f: view SchemaField = fields[i]
+                let sn: U128 = fnv128_opt_name(s, opt, .Some(f.name.clone()))
+                s = v3_hash_ty(opt, sn, f.ty)
+            }
+            s
+        },
+    }
+}
+
+/// Compute the 8-byte `postcard-schema` v3 key (`FNV-1a-128 + fold + fmix64`, little-endian)
+/// over an ordered slice of [[SchemaKeyItem]]s.
+/// Byte-for-byte identical to `postcard_schema::Key::new`.
+pub fn compute_schema_key_v3(opt: SchemaHashOptions, items: [SchemaKeyItem]) -> [u8; 8] {
+    let flags: u64 = (if opt.names { 1u64 } else { 0u64 }) | (if opt.max_len { 2u64 } else { 0u64 })
+    let s: U128 = fnv128_bytes(FNV128_BASIS, b"postcard-schema/key/v3")
+    s = fnv128_varint(s, flags)
+    s = fnv128_varint(s, items.len())
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Str(text) => s = fnv128_str(fnv128_byte(s, V3_ITEM_STRING), text),
+            .Schema(ty) => s = v3_hash_ty(opt, fnv128_byte(s, V3_ITEM_SCHEMA), ty),
+        }
+    }
+    u64_to_le_bytes(fnv128_finish_u64(s))
+}
+
+/// Compute the deterministic 64-bit `postcard-schema` v3 hash of `schema` with default options.
+pub fn compute_schema_hash(schema: SchemaType) -> u64 {
+    let items: Vec<SchemaKeyItem> = [.Schema(schema.clone())]
+    let key: [u8; 8] = compute_schema_key_v3(SchemaHashOptions.default(), items.view_of())
+    std.bytes.load_u64_le(key, 0u64)
+}
+
+/// Compute the deterministic 64-bit `postcard-schema` v3 key hash of `(path, schema)` with default options.
+pub fn compute_schema_hash_with_path(path: str, schema: SchemaType) -> u64 {
+    let items: Vec<SchemaKeyItem> = [.Str(path.clone()), .Schema(schema.clone())]
+    let key: [u8; 8] = compute_schema_key_v3(SchemaHashOptions.default(), items.view_of())
+    std.bytes.load_u64_le(key, 0u64)
+}
+
+// --- Postcard Schema Key v2 (`postcard-schema-legacy`: 64-bit FNV-1a) ---
+
+/// Legacy v2 key hashing flavor (`postcard-schema 0.2` vs `postcard-schema-ng 0.4`).
+@derive(Copy, Eq, Show)
+pub enum SchemaKeyV2Flavor {
+    PostcardSchemaV02
+    PostcardSchemaNgV04
+}
+
+priv const V2_TAG_BOOL: u8 = 0x11u8
+priv const V2_TAG_I8: u8 = 0xC5u8
+priv const V2_TAG_U8: u8 = 0x3Du8
+priv const V2_TAG_I16: u8 = 0x1Du8
+priv const V2_TAG_I32: u8 = 0x0Du8
+priv const V2_TAG_I64: u8 = 0x0Bu8
+priv const V2_TAG_I128: u8 = 0x02u8
+priv const V2_TAG_U16: u8 = 0x83u8
+priv const V2_TAG_U32: u8 = 0xD3u8
+priv const V2_TAG_U64: u8 = 0x13u8
+priv const V2_TAG_U128: u8 = 0x8Bu8
+priv const V2_TAG_F32: u8 = 0xEFu8
+priv const V2_TAG_F64: u8 = 0x71u8
+priv const V2_TAG_CHAR: u8 = 0xC1u8
+priv const V2_TAG_STRING: u8 = 0x25u8
+priv const V2_TAG_OPTION: u8 = 0x6Du8
+priv const V2_TAG_UNIT: u8 = 0x47u8
+priv const V2_TAG_SEQ: u8 = 0x03u8
+priv const V2_TAG_TUPLE: u8 = 0xA7u8
+priv const V2_TAG_MAP: u8 = 0x4Fu8
+priv const V2_TAG_ENUM: u8 = 0xE9u8
+priv const V2_TAG_MAX_LEN: u8 = 0x2Bu8
+priv const V2_TAG_BYTE_ARRAY_V02: u8 = 0x65u8
+
+priv const V2_STRUCT_TAGS: [u8; 4] = [0xBFu8, 0x9Du8, 0x05u8, 0x7Fu8]
+priv const V2_VARIANT_TAGS: [u8; 4] = [0xB5u8, 0xDFu8, 0xC7u8, 0x67u8]
+
+@inline
+priv fn fnv64_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+}
+
+@inline
+priv fn fnv64_max_len(h_in: u64, enabled: bool, max_len: std.Option<u64>) -> u64 {
+    if !enabled { return h_in }
+    let h: u64 = fnv64_byte(h_in, V2_TAG_MAX_LEN)
+    match max_len {
+        .None => h,
+        .Some(n) => {
+            let v: u64 = n
+            while v >= 0x80u64 {
+                h = fnv64_byte(h, (v & 0x7Fu64).to_u8() | 0x80u8)
+                v = v >> 7u64
+            }
+            fnv64_byte(h, v.to_u8())
+        },
+    }
+}
+
+priv fn v2_hash_ty(flavor: SchemaKeyV2Flavor, max_len_on: bool, h_in: u64, ty: SchemaType) -> u64 {
+    match ty {
+        .Bool => fnv64_byte(h_in, V2_TAG_BOOL),
+        .I8 => fnv64_byte(h_in, V2_TAG_I8),
+        .U8 => fnv64_byte(h_in, V2_TAG_U8),
+        .I16 => fnv64_byte(h_in, V2_TAG_I16),
+        .I32 => fnv64_byte(h_in, V2_TAG_I32),
+        .I64 => fnv64_byte(h_in, V2_TAG_I64),
+        .I128 => fnv64_byte(h_in, V2_TAG_I128),
+        .U16 => fnv64_byte(h_in, V2_TAG_U16),
+        .U32 => fnv64_byte(h_in, V2_TAG_U32),
+        .U64 => fnv64_byte(h_in, V2_TAG_U64),
+        .U128 => fnv64_byte(h_in, V2_TAG_U128),
+        .F32 => fnv64_byte(h_in, V2_TAG_F32),
+        .F64 => fnv64_byte(h_in, V2_TAG_F64),
+        .Char => fnv64_byte(h_in, V2_TAG_CHAR),
+        .Unit => fnv64_byte(h_in, V2_TAG_UNIT),
+        .Str { max_len } => fnv64_max_len(fnv64_byte(h_in, V2_TAG_STRING), max_len_on, max_len),
+        .Bytes { max_len } => match flavor {
+            .PostcardSchemaV02 => fnv64_byte(h_in, V2_TAG_BYTE_ARRAY_V02),
+            .PostcardSchemaNgV04 => fnv64_max_len(fnv64_byte(fnv64_byte(h_in, V2_TAG_SEQ), V2_TAG_U8), max_len_on, max_len),
+        },
+        .Option(inner) => v2_hash_ty(flavor, max_len_on, fnv64_byte(h_in, V2_TAG_OPTION), inner.view()),
+        .Seq { element, max_len } => {
+            let h: u64 = v2_hash_ty(flavor, max_len_on, fnv64_byte(h_in, V2_TAG_SEQ), element.view())
+            fnv64_max_len(h, max_len_on, max_len)
+        },
+        .Tuple(ts) => {
+            let h: u64 = fnv64_byte(h_in, V2_TAG_TUPLE)
+            for i in 0u64..ts.len() {
+                h = v2_hash_ty(flavor, max_len_on, h, ts[i])
+            }
+            h
+        },
+        .Map { key, val, max_len } => {
+            let h: u64 = v2_hash_ty(flavor, max_len_on, fnv64_byte(h_in, V2_TAG_MAP), key.view())
+            h = v2_hash_ty(flavor, max_len_on, h, val.view())
+            fnv64_max_len(h, max_len_on, max_len)
+        },
+        .Struct { data, .. } => v2_hash_data(flavor, max_len_on, h_in, data, V2_STRUCT_TAGS),
+        .Enum { variants, .. } => {
+            let h: u64 = fnv64_byte(h_in, V2_TAG_ENUM)
+            for i in 0u64..variants.len() {
+                let v: view SchemaVariant = variants[i]
+                let hn: u64 = std.hash.fnv1a_from(h, v.name)
+                h = v2_hash_data(flavor, max_len_on, hn, v.data, V2_VARIANT_TAGS)
+            }
+            h
+        },
+    }
+}
+
+priv fn v2_hash_data(
+    flavor: SchemaKeyV2Flavor,
+    max_len_on: bool,
+    h_in: u64,
+    data: SchemaData,
+    tags: [u8; 4],
+) -> u64 {
+    match data {
+        .Unit => fnv64_byte(h_in, tags[0u64]),
+        .Newtype(inner) => v2_hash_ty(flavor, max_len_on, fnv64_byte(h_in, tags[1u64]), inner.view()),
+        .Tuple(ts) => {
+            let h: u64 = fnv64_byte(h_in, tags[2u64])
+            for i in 0u64..ts.len() {
+                h = v2_hash_ty(flavor, max_len_on, h, ts[i])
+            }
+            h
+        },
+        .Struct(fields) => {
+            let h: u64 = fnv64_byte(h_in, tags[3u64])
+            for i in 0u64..fields.len() {
+                let f: view SchemaField = fields[i]
+                let hn: u64 = std.hash.fnv1a_from(h, f.name)
+                h = v2_hash_ty(flavor, max_len_on, hn, f.ty)
+            }
+            h
+        },
+    }
+}
+
+/// Compute a legacy v2 64-bit FNV-1a schema key (`postcard-schema 0.2` / `postcard-schema-ng 0.4`).
+pub fn compute_schema_key_v2(
+    flavor: SchemaKeyV2Flavor,
+    opt: SchemaHashOptions,
+    items: [SchemaKeyItem],
+) -> [u8; 8] {
+    let max_len_on: bool = opt.max_len && (flavor == .PostcardSchemaNgV04)
+    let h: u64 = std.hash.FNV_BASIS
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Str(text) => h = std.hash.fnv1a_from(h, text),
+            .Schema(ty) => h = v2_hash_ty(flavor, max_len_on, h, ty),
+        }
+    }
+    u64_to_le_bytes(h)
+}
+
+/// Compute a 64-bit FNV-1a legacy v2 hash of `schema` (`PostcardSchemaV02` flavor).
+pub fn compute_schema_hash_fnv1a64(schema: SchemaType) -> u64 {
+    let items: Vec<SchemaKeyItem> = [.Schema(schema.clone())]
+    let key: [u8; 8] = compute_schema_key_v2(.PostcardSchemaV02, SchemaHashOptions.default(), items.view_of())
+    std.bytes.load_u64_le(key, 0u64)
+}

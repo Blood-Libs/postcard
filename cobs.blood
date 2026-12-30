@@ -1,0 +1,474 @@
+/// Consistent Overhead Byte Stuffing (COBS) encoder, zero-allocation in-place decoder,
+/// frame splitter, and chunk-arbitrary streaming `CobsAccumulator`.
+///
+/// Exact wire parity with `postcard-cobs` (Cheshire & Baker 1999, `0x00` sentinel framing):
+/// - Uses `std.bytes.find_byte` (SWAR/SIMD zero scan) to jump across non-zero runs.
+/// - `cobs_encode_into` / `cobs_decode_in_place` / `cobs_decode_into` / `CobsAccumulator.feed_raw`
+///   all perform zero heap allocations on their hot paths.
+namespace postcard
+
+/// Maximum number of COBS-encoded bytes required for `source_len` payload bytes,
+/// **excluding** the terminating `0x00` sentinel byte.
+///
+/// - `0 -> 1` (`[0x01]`)
+/// - `254 -> 255`
+/// - `255 -> 257`
+/// Saturates at `std.u64.MAX` on overflow.
+@inline
+pub fn cobs_max_encoding_len(source_len: u64) -> u64 {
+    if source_len == 0u64 {
+        return 1u64
+    }
+    let overhead: u64 = (source_len - 1u64) / 254u64 + 1u64
+    source_len.saturating_add(overhead)
+}
+
+/// Maximum number of bytes required for a complete COBS frame of `source_len` payload bytes,
+/// **including** the terminating `0x00` sentinel byte (matches `postcard_cobs::max_frame_len`).
+///
+/// - `0 -> 2` (`[0x01, 0x00]`)
+/// - `254 -> 256`
+/// - `255 -> 258`
+/// Saturates at `std.u64.MAX` on overflow.
+@inline
+pub fn cobs_max_frame_len(source_len: u64) -> u64 {
+    cobs_max_encoding_len(source_len).saturating_add(1u64)
+}
+
+/// Zero-allocation COBS encoder writing directly into `dst` (without trailing `0x00` sentinel).
+/// Returns the exact number of bytes written, or fails `BufferFull` if `dst` is too small.
+pub fn cobs_encode_into(src: [u8], mut dst: [u8]) -> u64 fails { PostcardError } {
+    let slen: u64 = src.len()
+    let dlen: u64 = dst.len()
+    if slen == 0u64 {
+        if dlen < 1u64 {
+            fail PostcardError.BufferFull { needed: 1u64, available: 0u64 }
+        }
+        dst[0u64] = 1u8
+        return 1u64
+    }
+    let pos: u64 = 0u64
+    let out: u64 = 0u64
+    let ended_on_zero: bool = false
+    while pos < slen {
+        let rem: u64 = slen - pos
+        let lim: u64 = if rem > 254u64 { pos + 254u64 } else { slen }
+        let z: u64 = std.bytes.find_byte(src, pos, lim, 0u8)
+        let run: u64 = z - pos
+        let need: u64 = run + 1u64
+        if out >= dlen || dlen - out < need {
+            fail PostcardError.BufferFull { needed: out + need, available: dlen }
+        }
+        dst[out] = need.to_u8()
+        out += 1u64
+        for k in 0u64..run {
+            dst[out + k] = src[pos + k]
+        }
+        out += run
+        if z < lim {
+            pos = z + 1u64
+            ended_on_zero = pos == slen
+        } else {
+            pos = lim
+            ended_on_zero = false
+        }
+    }
+    if ended_on_zero {
+        if out >= dlen {
+            fail PostcardError.BufferFull { needed: out + 1u64, available: dlen }
+        }
+        dst[out] = 1u8
+        out += 1u64
+    }
+    out
+}
+
+/// Zero-allocation COBS encoder writing directly into `dst` **with** the trailing `0x00` sentinel.
+/// Returns total frame bytes written (including the `0x00` terminator).
+pub fn cobs_encode_into_with_sentinel(src: [u8], mut dst: [u8]) -> u64 fails { PostcardError } {
+    let written: u64 = cobs_encode_into(src, mut dst)?
+    if written >= dst.len() {
+        fail PostcardError.BufferFull { needed: written + 1u64, available: dst.len() }
+    }
+    dst[written] = 0u8
+    written + 1u64
+}
+
+/// Append COBS-encoded bytes of `src` directly onto `out` (with bulk `push_bytes` copies).
+/// Optionally appends the `0x00` sentinel byte when `with_sentinel` is `true`.
+pub fn cobs_encode_append(src: [u8], mut out: std.bytes.Bytes, with_sentinel: bool) {
+    let slen: u64 = src.len()
+    let reserve_len: u64 = if with_sentinel {
+        cobs_max_frame_len(slen)
+    } else {
+        cobs_max_encoding_len(slen)
+    }
+    out.reserve(reserve_len)
+    if slen == 0u64 {
+        out.push_byte(1u8)
+        if with_sentinel { out.push_byte(0u8) }
+        return
+    }
+    let pos: u64 = 0u64
+    let ended_on_zero: bool = false
+    while pos < slen {
+        let rem: u64 = slen - pos
+        let lim: u64 = if rem > 254u64 { pos + 254u64 } else { slen }
+        let z: u64 = std.bytes.find_byte(src, pos, lim, 0u8)
+        let run: u64 = z - pos
+        out.push_byte((run + 1u64).to_u8())
+        if run > 0u64 {
+            out.push_bytes(src[pos..z])
+        }
+        if z < lim {
+            pos = z + 1u64
+            ended_on_zero = pos == slen
+        } else {
+            pos = lim
+            ended_on_zero = false
+        }
+    }
+    if ended_on_zero {
+        out.push_byte(1u8)
+    }
+    if with_sentinel {
+        out.push_byte(0u8)
+    }
+}
+
+/// COBS-encode `src` into a new `Vec<u8>` (without trailing `0x00` sentinel).
+pub fn cobs_encode(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cobs_max_encoding_len(src.len()))
+    cobs_encode_append(src, mut out, false)
+    out.into_vec()
+}
+
+/// COBS-encode `src` into a new `Vec<u8>` **with** the trailing `0x00` sentinel byte
+/// (matches `postcard_cobs::encode_to_vec`).
+pub fn cobs_encode_with_sentinel(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cobs_max_frame_len(src.len()))
+    cobs_encode_append(src, mut out, true)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// COBS decoding (zero-alloc in-place, out-of-place, and owned Vec)
+// ---------------------------------------------------------------------------
+
+/// Decode a raw COBS frame (no `0x00` sentinel bytes inside) **in place** with zero heap allocations.
+///
+/// On success, the decoded payload occupies `frame[0..decoded_len]` and `decoded_len` is returned.
+/// Rejects empty frames (`CobsNoFrame`), embedded zero bytes, or code blocks that overrun `frame`
+/// (`CobsInvalidFrame`). Compatible with `postcard 1.x` trailing empty blocks (`[0xFF, ..254, 0x01]`).
+pub fn cobs_decode_in_place(mut frame: [u8]) -> u64 fails { PostcardError } {
+    let flen: u64 = frame.len()
+    if flen == 0u64 {
+        fail PostcardError.CobsNoFrame
+    }
+    let src: u64 = 0u64
+    let dst: u64 = 0u64
+    while src < flen {
+        let code: u64 = frame[src].to_u64()
+        if code == 0u64 || code > flen - src {
+            fail PostcardError.CobsInvalidFrame { at: src }
+        }
+        let run: u64 = code - 1u64
+        // `dst <= src` always holds, so forward shifting is overlap-safe and checks for zero bytes.
+        for i in 0u64..run {
+            let b: u8 = frame[src + 1u64 + i]
+            if b == 0u8 {
+                fail PostcardError.CobsInvalidFrame { at: src + 1u64 + i }
+            }
+            frame[dst + i] = b
+        }
+        dst += run
+        src += code
+        if code != 0xFFu64 && src < flen {
+            frame[dst] = 0u8
+            dst += 1u64
+        }
+    }
+    dst
+}
+
+/// Decode a raw COBS frame (no `0x00` sentinel bytes inside) into `dst` with zero heap allocations.
+/// Returns the number of decoded bytes written to `dst`.
+pub fn cobs_decode_frame_into(frame: [u8], mut dst: [u8]) -> u64 fails { PostcardError } {
+    let flen: u64 = frame.len()
+    let dlen: u64 = dst.len()
+    if flen == 0u64 {
+        fail PostcardError.CobsNoFrame
+    }
+    let src: u64 = 0u64
+    let out: u64 = 0u64
+    while src < flen {
+        let code: u64 = frame[src].to_u64()
+        if code == 0u64 || code > flen - src {
+            fail PostcardError.CobsInvalidFrame { at: src }
+        }
+        let run: u64 = code - 1u64
+        if run > dlen - out {
+            fail PostcardError.BufferFull { needed: out + run, available: dlen }
+        }
+        for i in 0u64..run {
+            let b: u8 = frame[src + 1u64 + i]
+            if b == 0u8 {
+                fail PostcardError.CobsInvalidFrame { at: src + 1u64 + i }
+            }
+            dst[out + i] = b
+        }
+        out += run
+        src += code
+        if code != 0xFFu64 && src < flen {
+            if out >= dlen {
+                fail PostcardError.BufferFull { needed: out + 1u64, available: dlen }
+            }
+            dst[out] = 0u8
+            out += 1u64
+        }
+    }
+    out
+}
+
+/// Strip an optional single trailing `0x00` sentinel from `src`, rejecting empty inputs or
+/// interior `0x00` bytes.
+@inline
+priv fn strip_optional_sentinel(src: [u8]) -> [u8] fails { PostcardError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        fail PostcardError.CobsNoFrame
+    }
+    let first_zero: u64 = std.bytes.find_byte(src, 0u64, n, 0u8)
+    if first_zero == 0u64 {
+        fail PostcardError.CobsNoFrame
+    }
+    if first_zero == n {
+        src
+    } else if first_zero == n - 1u64 {
+        src[0u64..first_zero]
+    } else {
+        fail PostcardError.CobsInvalidFrame { at: first_zero }
+    }
+}
+
+/// Decode a COBS frame (with or without a single trailing `0x00` sentinel) into `dst`.
+/// Zero heap allocations. Returns decoded byte count.
+pub fn cobs_decode_into(src: [u8], mut dst: [u8]) -> u64 fails { PostcardError } {
+    let frame: [u8] = strip_optional_sentinel(src)?
+    cobs_decode_frame_into(frame, mut dst)?
+}
+
+/// Decode a COBS frame (with or without a single trailing `0x00` sentinel) into an owned `Vec<u8>`.
+pub fn cobs_decode(src: [u8]) -> Vec<u8> fails { PostcardError } {
+    let frame: [u8] = strip_optional_sentinel(src)?
+    let out: Vec<u8> = Vec.filled<u8>(frame.len(), 0u8)
+    let decoded: u64 = {
+        let dst: [u8] = out.slice_mut(0u64, frame.len())
+        cobs_decode_frame_into(frame, mut dst)?
+    }
+    out.truncate(decoded)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stream frame extraction (`take_frame` parity with `postcard-cobs`)
+// ---------------------------------------------------------------------------
+
+/// Result of extracting one delimited COBS frame from a stream slice.
+@derive(Copy, Eq, Show)
+pub enum CobsTakeFrame {
+    /// Decoded in-place into `stream[start..start + len]`; remainder starts at `stream[consumed..]`.
+    Ready { pub start: u64, pub len: u64, pub consumed: u64 }
+    /// Input was empty or contained only `0x00` bytes; remainder is empty (`consumed == stream.len()`).
+    NoFrame { pub consumed: u64 }
+    /// Frame was not terminated by a `0x00` sentinel; `consumed == 0` so caller can retain full input.
+    Truncated { pub consumed: u64 }
+    /// Frame ended at a `0x00` sentinel but was structurally invalid; remainder starts at `stream[consumed..]`.
+    InvalidFrame { pub at: u64, pub consumed: u64 }
+}
+
+/// Locate and decode the first `0x00`-terminated COBS frame in `stream` **in place** (zero heap allocations).
+///
+/// Exact semantics of `postcard_cobs::take_frame`:
+/// - Leading `0x00` sentinel bytes are skipped.
+/// - Terminating `0x00` sentinel is required and consumed (excluded from the remainder).
+/// - On `Truncated`, `consumed` is `0` so the caller can append more bytes and retry.
+/// - On `InvalidFrame`, `consumed` advances past the bad frame's sentinel so the next frame can be decoded.
+pub fn cobs_take_frame_in_place(mut stream: [u8]) -> CobsTakeFrame {
+    let n: u64 = stream.len()
+    let start: u64 = 0u64
+    while start < n && stream[start] == 0u8 {
+        start += 1u64
+    }
+    if start == n {
+        return .NoFrame { consumed: n }
+    }
+    let sentinel: u64 = std.bytes.find_byte(stream, start, n, 0u8)
+    if sentinel == n {
+        return .Truncated { consumed: 0u64 }
+    }
+    let consumed: u64 = sentinel + 1u64
+    let flen: u64 = sentinel - start
+    let src: u64 = 0u64
+    let dst: u64 = 0u64
+    while src < flen {
+        let code: u64 = stream[start + src].to_u64()
+        if code == 0u64 || code > flen - src {
+            return .InvalidFrame { at: start + src, consumed }
+        }
+        let run: u64 = code - 1u64
+        for i in 0u64..run {
+            stream[start + dst + i] = stream[start + src + 1u64 + i]
+        }
+        dst += run
+        src += code
+        if code != 0xFFu64 && src < flen {
+            stream[start + dst] = 0u8
+            dst += 1u64
+        }
+    }
+    .Ready { start, len: dst, consumed }
+}
+
+/// Locate the first `0x00`-terminated COBS frame in an immutable `stream`, decode it into a fresh
+/// `Vec<u8>`, and return `(decoded_payload, remaining_slice)`.
+pub fn cobs_take_frame(stream: [u8]) -> (Vec<u8>, [u8]) from { stream } fails { PostcardError } {
+    let n: u64 = stream.len()
+    let start: u64 = 0u64
+    while start < n && stream[start] == 0u8 {
+        start += 1u64
+    }
+    if start == n {
+        fail PostcardError.CobsNoFrame
+    }
+    let sentinel: u64 = std.bytes.find_byte(stream, start, n, 0u8)
+    if sentinel == n {
+        fail PostcardError.CobsTruncated
+    }
+    let frame: [u8] = stream[start..sentinel]
+    let out: Vec<u8> = Vec.filled<u8>(frame.len(), 0u8)
+    let decoded: u64 = {
+        let dst: [u8] = out.slice_mut(0u64, frame.len())
+        cobs_decode_frame_into(frame, mut dst)?
+    }
+    out.truncate(decoded)
+    (move out, stream[sentinel + 1u64..n])
+}
+
+// ---------------------------------------------------------------------------
+// CobsAccumulator — chunk-arbitrary streaming COBS deframer (zero alloc on feed!)
+// ---------------------------------------------------------------------------
+
+/// Result of feeding a chunk into [[CobsAccumulator.feed_raw]].
+@derive(Copy, Eq, Show)
+pub enum CobsFeedRaw {
+    /// All bytes in `input` were consumed; frame is still incomplete.
+    Consumed
+    /// Reached a `0x00` sentinel for a frame that exceeded the accumulator's capacity.
+    /// The remaining unconsumed input is `input[consumed..]`.
+    OverFull { pub consumed: u64 }
+    /// Reached a `0x00` sentinel, but the COBS frame was invalid.
+    /// The remaining unconsumed input is `input[consumed..]`.
+    FrameError { pub error: PostcardError, pub consumed: u64 }
+    /// Complete COBS frame decoded in place inside the accumulator buffer.
+    /// Access the decoded payload via `acc.frame_bytes(frame_len)` before the next `feed_raw` call;
+    /// the remaining unconsumed input is `input[consumed..]`.
+    Ready { pub frame_len: u64, pub consumed: u64 }
+}
+
+/// Streaming COBS frame accumulator for receiving arbitrary-sized chunks from UART, TCP, or pipes.
+///
+/// Pre-allocates a single fixed-capacity buffer once in `with_capacity(max_frame_bytes)` and performs
+/// **zero heap allocations** across all subsequent `feed_raw` / `frame_bytes` calls.
+/// Exact state-machine parity with `postcard_cobs::CobsAccumulator`:
+/// - Leading and consecutive `0x00` bytes are ignored.
+/// - Oversized frames do not corrupt subsequent frames; they drain silently until their `0x00`
+///   sentinel and report `OverFull` once complete.
+pub struct CobsAccumulator {
+    priv buf: Vec<u8>
+    priv cap: u64
+    priv idx: u64
+}
+
+/// Create a new `CobsAccumulator` capable of holding raw COBS frames up to `max_frame_bytes`
+/// (excluding the terminating `0x00` sentinel).
+pub fn CobsAccumulator.with_capacity(max_frame_bytes: u64) -> CobsAccumulator {
+    CobsAccumulator {
+        buf: Vec.filled<u8>(max_frame_bytes, 0u8),
+        cap: max_frame_bytes,
+        idx: 0u64,
+    }
+}
+
+/// Configured maximum raw COBS frame size (bytes, excluding trailing `0x00`).
+@inline
+pub fn CobsAccumulator.capacity(acc: CobsAccumulator) -> u64 { acc.cap }
+
+/// Number of raw frame bytes accumulated so far (may exceed `capacity()` while draining an `OverFull` frame).
+@inline
+pub fn CobsAccumulator.buffered_len(acc: CobsAccumulator) -> u64 { acc.idx }
+
+/// Discard any partially accumulated frame bytes and reset the accumulator to empty.
+@inline
+pub fn CobsAccumulator.reset(mut acc: CobsAccumulator) {
+    acc.idx = 0u64
+}
+
+/// Borrow the decoded payload bytes produced by the most recent `CobsFeedRaw.Ready { frame_len, .. }`.
+/// Zero-copy, zero-allocation. Must be consumed before the next `feed_raw` call.
+@inline
+pub fn CobsAccumulator.frame_bytes(acc: CobsAccumulator, frame_len: u64) -> [u8] {
+    let n: u64 = if frame_len <= acc.cap { frame_len } else { acc.cap }
+    acc.buf.view_of()[0u64..n]
+}
+
+/// Append `chunk` to the internal accumulator buffer without ever growing past `cap`.
+/// If `idx + chunk.len() > cap`, bytes are not written and `idx` saturates upward so the
+/// eventual `0x00` sentinel reports `OverFull`.
+@inline
+priv fn CobsAccumulator.extend_raw(mut acc: CobsAccumulator, chunk: [u8]) {
+    let clen: u64 = chunk.len()
+    let end: u64 = acc.idx.saturating_add(clen)
+    if end <= acc.cap && clen > 0u64 {
+        acc.buf.copy_from_slice(acc.idx, chunk, 0u64, clen)
+    }
+    acc.idx = end
+}
+
+/// Feed an arbitrary chunk of wire bytes into the accumulator with zero heap allocations.
+///
+/// Call in a loop while `!window.is_empty()`, advancing `window = window[consumed..]` on
+/// `Ready`, `OverFull`, or `FrameError`, and breaking on `Consumed`.
+pub fn CobsAccumulator.feed_raw(mut acc: CobsAccumulator, input: [u8]) -> CobsFeedRaw {
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let z: u64 = std.bytes.find_byte(input, pos, n, 0u8)
+        if z == n {
+            acc.extend_raw(input[pos..n])
+            return .Consumed
+        }
+        if z > pos {
+            acc.extend_raw(input[pos..z])
+        }
+        let frame_len: u64 = acc.idx
+        acc.idx = 0u64
+        let consumed: u64 = z + 1u64
+        if frame_len == 0u64 {
+            // Empty frame (leading or repeated `0x00` sentinel): skip and continue scanning.
+            pos = consumed
+            continue
+        }
+        if frame_len > acc.cap {
+            return .OverFull { consumed }
+        }
+        let slice_mut: [u8] = acc.buf.slice_mut(0u64, frame_len)
+        return try {
+            let decoded: u64 = cobs_decode_in_place(mut slice_mut)?
+            CobsFeedRaw.Ready { frame_len: decoded, consumed }
+        } catch {
+            e => CobsFeedRaw.FrameError { error: e, consumed }
+        }
+    }
+    .Consumed
+}

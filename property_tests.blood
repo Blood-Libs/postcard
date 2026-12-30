@@ -1,0 +1,240 @@
+/// Property & fuzz tests using `std.Tape`: verifies lossless varint/ZigZag roundtrips,
+/// COBS zero-free invariants, chunk-arbitrary `CobsAccumulator` streaming, CRC32 integrity,
+/// dynamic schema roundtrips, and trap-free decoding on arbitrary untrusted byte streams.
+namespace postcard
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let mode: u64 = t.pick(4u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        if mode == 0u64 {
+            // Dense zeros (stresses COBS zero runs & sentinel handling)
+            out.push(if t.pick(3u64) == 0u64 { 0u8 } else { t.pick(256u64).to_u8() })
+        } else if mode == 1u64 {
+            // Zero-free long runs (stresses 254-byte COBS block boundaries)
+            out.push((1u64 + t.pick(255u64)).to_u8())
+        } else {
+            out.push(t.pick(256u64).to_u8())
+        }
+    }
+    out
+}
+
+test "prop: varint and zigzag roundtrip across u16/i16/u32/i32/u64/i64/u128/i128" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let v16: u16 = t.pick(65536u64).to_u16()
+        let e16: Vec<u8> = encode_u16(v16)
+        assert e16.len() == varint_len_u16(v16) && e16.len() <= VARINT_MAX_U16
+        assert e16.len() == 1u64 || e16[e16.len() - 1u64] != 0u8
+        assert decode_u16(e16.view_of())? == (v16, e16.len())
+
+        let s16: i16 = v16.to_i16()
+        assert zigzag_decode_i16(zigzag_encode_i16(s16)) == s16
+        let es16: Vec<u8> = encode_i16(s16)
+        assert es16.len() == varint_len_i16(s16)
+        assert decode_i16(es16.view_of())? == (s16, es16.len())
+
+        let v32: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let e32: Vec<u8> = encode_u32(v32)
+        assert e32.len() == varint_len_u32(v32) && e32.len() <= VARINT_MAX_U32
+        assert decode_u32(e32.view_of())? == (v32, e32.len())
+
+        let s32: i32 = v32.to_i32()
+        assert zigzag_decode_i32(zigzag_encode_i32(s32)) == s32
+        let es32: Vec<u8> = encode_i32(s32)
+        assert decode_i32(es32.view_of())? == (s32, es32.len())
+
+        let v64: u64 = draw_u64(mut t)
+        let e64: Vec<u8> = encode_u64(v64)
+        assert e64.len() == varint_len_u64(v64) && e64.len() <= VARINT_MAX_U64
+        assert decode_u64(e64.view_of())? == (v64, e64.len())
+
+        let s64: i64 = v64.to_i64()
+        assert zigzag_decode_i64(zigzag_encode_i64(s64)) == s64
+        let es64: Vec<u8> = encode_i64(s64)
+        assert decode_i64(es64.view_of())? == (s64, es64.len())
+
+        let v128: U128 = U128.from_halves(draw_u64(mut t), draw_u64(mut t))
+        let e128: Vec<u8> = encode_u128(v128)
+        assert e128.len() == varint_len_u128(v128) && e128.len() <= VARINT_MAX_U128
+        assert decode_u128(e128.view_of())? == (v128, e128.len())
+
+        let s128: I128 = I128.from_u128_bits(v128)
+        assert zigzag_decode_i128(zigzag_encode_i128(s128)) == s128
+        let es128: Vec<u8> = encode_i128(s128)
+        assert decode_i128(es128.view_of())? == (s128, es128.len())
+    }
+}
+
+test "prop: COBS encode/decode/in-place and CobsAccumulator random chunking" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload: Vec<u8> = draw_bytes(mut t, 540u64)
+    let encoded: Vec<u8> = cobs_encode(payload.view_of())
+    assert encoded.len() >= 1u64 && encoded.len() <= cobs_max_encoding_len(payload.len())
+    // Encoded COBS payload must contain ZERO `0x00` bytes!
+    assert std.bytes.find_byte(encoded.view_of(), 0u64, encoded.len(), 0u8) == encoded.len()
+
+    // Owned decode matches
+    assert cobs_decode(encoded.view_of())? == payload
+
+    // In-place decode matches
+    let copy: Vec<u8> = encoded.clone()
+    let dec_len: u64 = {
+        let m: [u8] = copy.slice_mut(0u64, copy.len())
+        cobs_decode_in_place(mut m)?
+    }
+    assert std.bytes.eq(copy.view_of()[0u64..dec_len], payload.view_of())
+
+    // Framed with sentinel fed in random-sized chunks into CobsAccumulator
+    let frame: Vec<u8> = cobs_encode_with_sentinel(payload.view_of())
+    assert frame.len() == encoded.len() + 1u64 && frame[frame.len() - 1u64] == 0u8
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(cobs_max_encoding_len(payload.len()))
+    let pos: u64 = 0u64
+    let got_ready: bool = false
+    while pos < frame.len() {
+        let step: u64 = 1u64 + t.pick(32u64)
+        let end: u64 = if pos + step <= frame.len() { pos + step } else { frame.len() }
+        match acc.feed_raw(frame.view_of()[pos..end]) {
+            .Consumed => {},
+            .Ready { frame_len, consumed } => {
+                assert std.bytes.eq(acc.frame_bytes(frame_len), payload.view_of())
+                assert pos + consumed == frame.len()
+                got_ready = true
+            },
+            _ => assert false,
+        }
+        pos = end
+    }
+    assert got_ready
+}
+
+test "prop: CRC32 + COBS multi-frame streaming roundtrip and bit-flip rejection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(5u64)
+    let expected: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for _ in 0u64..count {
+        let msg: Vec<u8> = draw_bytes(mut t, 64u64)
+        let frame: Vec<u8> = to_stdvec_cobs_crc32(msg.clone())?
+        stream.push_bytes(frame.view_of())
+        expected.push(move msg)
+    }
+
+    // Stream back via `take_from_bytes_cobs_crc32`
+    let rem: [u8] = stream.view_of()
+    for i in 0u64..count {
+        let (got, next_rem) = take_from_bytes_cobs_crc32<Vec<u8>>(rem)?
+        assert got == expected[i]
+        rem = next_rem
+    }
+    assert rem.len() == 0u64
+
+    // Single-bit corruption on first frame is always rejected
+    let sample: Vec<u8> = expected[0u64].clone()
+    let crc_frame: Vec<u8> = to_stdvec_crc32(sample)?
+    let flip_idx: u64 = t.pick(crc_frame.len())
+    let flip_bit: u8 = (1u64 << t.pick(8u64)).to_u8()
+    crc_frame[flip_idx] = crc_frame[flip_idx] ^ flip_bit
+    match try from_bytes_crc32<Vec<u8>>(crc_frame.view_of()) {
+        .Err(PostcardError.CrcMismatch { .. }) => {},
+        _ => assert false,
+    }
+}
+
+test "prop: trap-free fuzzing of Deserializer, COBS, CRC32, and dynamic schema on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+    let bytes: [u8] = raw.view_of()
+
+    // None of these may ever trap on arbitrary untrusted inputs
+    let _ = try decode_u16(bytes)
+    let _ = try decode_u32(bytes)
+    let _ = try decode_u64(bytes)
+    let _ = try decode_u128(bytes)
+    let _ = try decode_i64(bytes)
+    let _ = try decode_i128(bytes)
+    let _ = try from_bytes<bool>(bytes)
+    let _ = try from_bytes<str>(bytes)
+    let _ = try from_bytes<Vec<u32>>(bytes)
+    let _ = try from_bytes<Option<(u16, str)>>(bytes)
+    let _ = try cobs_decode(bytes)
+    let _ = try cobs_take_frame(bytes)
+    let _ = try unwrap_crc32(bytes, .Ieee)
+    let _ = try unwrap_crc32(bytes, .Castagnoli)
+    let _ = try from_bytes_cobs_crc32<str>(bytes)
+
+    let copy: Vec<u8> = raw.clone()
+    let m: [u8] = copy.slice_mut(0u64, copy.len())
+    let _ = try cobs_decode_in_place(mut m)
+
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(32u64)
+    let win: [u8] = bytes
+    while win.len() > 0u64 {
+        match acc.feed_raw(win) {
+            .Consumed => break,
+            .OverFull { consumed } => win = win[consumed..win.len()],
+            .FrameError { consumed, .. } => win = win[consumed..win.len()],
+            .Ready { consumed, .. } => win = win[consumed..win.len()],
+        }
+    }
+
+    let dyn_schema: SchemaType = SchemaType.struct_type("Fuzz", [
+        SchemaField.new("a", .Bool),
+        SchemaField.new("b", SchemaType.option(.I32)),
+        SchemaField.new("c", SchemaType.seq(.U16)),
+        SchemaField.new("d", SchemaType.str_type()),
+    ])
+    let _ = try decode_with_schema(dyn_schema, bytes)
+    assert acc.buffered_len() <= bytes.len()
+}
+
+test "prop: DynamicValue schema roundtrip across structs, options, seqs, and enums" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schema: SchemaType = SchemaType.struct_type("Record", [
+        SchemaField.new("flag", .Bool),
+        SchemaField.new("n128", .I128),
+        SchemaField.new("tag", SchemaType.option(.U32)),
+        SchemaField.new("vals", SchemaType.seq(.I16)),
+        SchemaField.new("kind", SchemaType.enum_type("Kind", [
+            SchemaVariant.unit("Idle"),
+            SchemaVariant.newtype("Code", .U16),
+            SchemaVariant.tuple("Pair", [.U8, .Bool]),
+        ])),
+    ])
+    let flag: bool = t.pick(2u64) == 1u64
+    let n128: I128 = I128.from_halves(draw_u64(mut t), draw_u64(mut t))
+    let tag: DynamicValue = if t.pick(2u64) == 0u64 {
+        DynamicValue.opt_none()
+    } else {
+        DynamicValue.opt_some(.U32(t.pick(0x1_0000_0000u64).to_u32()))
+    }
+    let cnt: u64 = t.pick(8u64)
+    let vals: Vec<DynamicValue> = Vec.with_capacity<DynamicValue>(cnt)
+    for _ in 0u64..cnt {
+        vals.push(.I16(t.pick(65536u64).to_u16().to_i16()))
+    }
+    let kind: DynamicValue = match t.pick(3u64) {
+        0u64 => DynamicValue.enum_unit("Idle"),
+        1u64 => DynamicValue.enum_newtype("Code", .U16(t.pick(65536u64).to_u16())),
+        _ => DynamicValue.enum_tuple("Pair", [.U8(t.pick(256u64).to_u8()), .Bool(t.pick(2u64) == 1u64)]),
+    }
+    let rec: DynamicValue = .Struct([
+        DynamicField.new("flag", .Bool(flag)),
+        DynamicField.new("n128", .I128(n128)),
+        DynamicField.new("tag", move tag),
+        DynamicField.new("vals", .Seq(move vals)),
+        DynamicField.new("kind", move kind),
+    ])
+    let wire: Vec<u8> = encode_with_schema(schema, rec)?
+    let (decoded, rem) = take_with_schema(schema, wire.view_of())?
+    assert decoded == rec && rem.len() == 0u64
+}

@@ -1,0 +1,9 @@
+/// Pure Blood implementation of the Postcard binary wire format, COBS framing,
+/// ZigZag/LEB128 varints, CRC32 envelopes, zero-copy Deserializer, and Postcard Schema/DynamicValue.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "postcard"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

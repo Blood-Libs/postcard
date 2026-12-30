@@ -1,0 +1,618 @@
+/// Exact Postcard LEB128 varint and ZigZag integer codec.
+///
+/// Follows the Postcard Wire Format specification:
+/// - Maximum encoded lengths: `u16`/`i16` = 3B, `u32`/`i32` = 5B, `u64`/`i64` = 10B, `u128`/`i128` = 19B.
+/// - Final-byte maximum values: `u16` = `0x03`, `u32` = `0x0F`, `u64` = `0x01`, `u128` = `0x03`.
+/// - Encoders always emit canonical minimal-length varints with inline 1-byte (`< 0x80`) fast paths
+///   and zero-allocation stack-buffer variants.
+/// - Decoders reject varints exceeding the type's max byte length or overflowing the final byte's
+///   allowed bits, while accepting non-canonical leading zero padding within the max length (matching
+///   `postcard-core` `atom.varint.decode.non-canonical`).
+namespace postcard
+
+pub const VARINT_MAX_U16: u64 = 3u64
+pub const VARINT_MAX_U32: u64 = 5u64
+pub const VARINT_MAX_U64: u64 = 10u64
+pub const VARINT_MAX_U128: u64 = 19u64
+
+pub const VARINT_LAST_MAX_U16: u8 = 0x03u8
+pub const VARINT_LAST_MAX_U32: u8 = 0x0Fu8
+pub const VARINT_LAST_MAX_U64: u8 = 0x01u8
+pub const VARINT_LAST_MAX_U128: u8 = 0x03u8
+
+// ---------------------------------------------------------------------------
+// ZigZag encoding & decoding (branchless, wrapping-safe)
+// ---------------------------------------------------------------------------
+
+/// ZigZag-encode an `i16` to `u16` (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 3`, `i16::MIN -> u16::MAX`).
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i16(n: i16) -> u16 {
+    let u: u16 = n.to_u16()
+    let mask: u16 = if n < 0i16 { 0xFFFFu16 } else { 0u16 }
+    (u << 1u16) ^ mask
+}
+
+/// ZigZag-decode a `u16` back to `i16`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i16(n: u16) -> i16 {
+    let mask: u16 = 0u16 - (n & 1u16)
+    ((n >> 1u16) ^ mask).to_i16()
+}
+
+/// ZigZag-encode an `i32` to `u32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    let u: u32 = n.to_u32()
+    let mask: u32 = if n < 0i32 { 0xFFFF_FFFFu32 } else { 0u32 }
+    (u << 1u32) ^ mask
+}
+
+/// ZigZag-decode a `u32` back to `i32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i32(n: u32) -> i32 {
+    let mask: u32 = 0u32 - (n & 1u32)
+    ((n >> 1u32) ^ mask).to_i32()
+}
+
+/// ZigZag-encode an `i64` to `u64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    let u: u64 = n.to_u64()
+    let mask: u64 = if n < 0i64 { std.u64.MAX } else { 0u64 }
+    (u << 1u64) ^ mask
+}
+
+/// ZigZag-decode a `u64` back to `i64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i64(n: u64) -> i64 {
+    let mask: u64 = 0u64 - (n & 1u64)
+    ((n >> 1u64) ^ mask).to_i64()
+}
+
+/// ZigZag-encode an `I128` to `U128`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i128(n: I128) -> U128 {
+    let mask: u64 = if (n.hi >> 63u64) != 0u64 { std.u64.MAX } else { 0u64 }
+    let lo_shl: u64 = n.lo << 1u64
+    let hi_shl: u64 = (n.hi << 1u64) | (n.lo >> 63u64)
+    U128 { lo: lo_shl ^ mask, hi: hi_shl ^ mask }
+}
+
+/// ZigZag-decode a `U128` back to `I128`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i128(n: U128) -> I128 {
+    let mask: u64 = 0u64 - (n.lo & 1u64)
+    let lo_shr: u64 = (n.lo >> 1u64) | (n.hi << 63u64)
+    let hi_shr: u64 = n.hi >> 1u64
+    I128 { lo: lo_shr ^ mask, hi: hi_shr ^ mask }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical encoded byte lengths (O(1) via leading_zeros)
+// ---------------------------------------------------------------------------
+
+/// Exact number of bytes required to varint-encode `v: u16` (`1..=3`).
+@inline(always)
+pub fn varint_len_u16(v: u16) -> u64 {
+    if v < 0x80u16 {
+        1u64
+    } else if v < 0x4000u16 {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+/// Exact number of bytes required to varint-encode `v: u32` (`1..=5`).
+@inline(always)
+pub fn varint_len_u32(v: u32) -> u64 {
+    if v < 0x80u32 {
+        return 1u64
+    }
+    let bits: u64 = 32u64 - v.leading_zeros().to_u64()
+    (bits + 6u64) / 7u64
+}
+
+/// Exact number of bytes required to varint-encode `v: u64` (`1..=10`).
+@inline(always)
+pub fn varint_len_u64(v: u64) -> u64 {
+    if v < 0x80u64 {
+        return 1u64
+    }
+    let bits: u64 = 64u64 - v.leading_zeros()
+    (bits + 6u64) / 7u64
+}
+
+/// Exact number of bytes required to varint-encode `v: U128` (`1..=19`).
+@inline(always)
+pub fn varint_len_u128(v: U128) -> u64 {
+    if v.hi == 0u64 && v.lo < 0x80u64 {
+        return 1u64
+    }
+    let bits: u64 = 128u64 - v.leading_zeros()
+    (bits + 6u64) / 7u64
+}
+
+@inline(always)
+pub fn varint_len_i16(v: i16) -> u64 { varint_len_u16(zigzag_encode_i16(v)) }
+
+@inline(always)
+pub fn varint_len_i32(v: i32) -> u64 { varint_len_u32(zigzag_encode_i32(v)) }
+
+@inline(always)
+pub fn varint_len_i64(v: i64) -> u64 { varint_len_u64(zigzag_encode_i64(v)) }
+
+@inline(always)
+pub fn varint_len_i128(v: I128) -> u64 { varint_len_u128(zigzag_encode_i128(v)) }
+
+// ---------------------------------------------------------------------------
+// Stack-buffer zero-alloc varint encoders (`_buf`, `_into`) and `Bytes` pushers
+// ---------------------------------------------------------------------------
+
+/// Encode `v: u16` into a stack `[u8; 3]`, returning `(buf, len)`.
+@inline
+pub fn encode_u16_buf(v: u16) -> ([u8; 3], u64) {
+    let out: [u8; 3] = [0u8; 3]
+    if v < 0x80u16 {
+        out[0u64] = v.to_u8()
+        return (out, 1u64)
+    }
+    let n: u16 = v
+    let i: u64 = 0u64
+    while n >= 0x80u16 {
+        out[i] = (n & 0x7Fu16).to_u8() | 0x80u8
+        n = n >> 7u16
+        i += 1u64
+    }
+    out[i] = n.to_u8()
+    (out, i + 1u64)
+}
+
+/// Encode `v: u32` into a stack `[u8; 5]`, returning `(buf, len)`.
+@inline
+pub fn encode_u32_buf(v: u32) -> ([u8; 5], u64) {
+    let out: [u8; 5] = [0u8; 5]
+    if v < 0x80u32 {
+        out[0u64] = v.to_u8()
+        return (out, 1u64)
+    }
+    let n: u32 = v
+    let i: u64 = 0u64
+    while n >= 0x80u32 {
+        out[i] = (n & 0x7Fu32).to_u8() | 0x80u8
+        n = n >> 7u32
+        i += 1u64
+    }
+    out[i] = n.to_u8()
+    (out, i + 1u64)
+}
+
+/// Encode `v: u64` into a stack `[u8; 10]`, returning `(buf, len)`.
+@inline
+pub fn encode_u64_buf(v: u64) -> ([u8; 10], u64) {
+    let out: [u8; 10] = [0u8; 10]
+    if v < 0x80u64 {
+        out[0u64] = v.to_u8()
+        return (out, 1u64)
+    }
+    let n: u64 = v
+    let i: u64 = 0u64
+    while n >= 0x80u64 {
+        out[i] = (n & 0x7Fu64).to_u8() | 0x80u8
+        n = n >> 7u64
+        i += 1u64
+    }
+    out[i] = n.to_u8()
+    (out, i + 1u64)
+}
+
+/// Encode `v: U128` into a stack `[u8; 19]`, returning `(buf, len)`.
+@inline
+pub fn encode_u128_buf(v: U128) -> ([u8; 19], u64) {
+    let out: [u8; 19] = [0u8; 19]
+    if v.hi == 0u64 && v.lo < 0x80u64 {
+        out[0u64] = v.lo.to_u8()
+        return (out, 1u64)
+    }
+    let lo: u64 = v.lo
+    let hi: u64 = v.hi
+    let i: u64 = 0u64
+    while hi != 0u64 || lo >= 0x80u64 {
+        out[i] = (lo & 0x7Fu64).to_u8() | 0x80u8
+        lo = (lo >> 7u64) | (hi << 57u64)
+        hi = hi >> 7u64
+        i += 1u64
+    }
+    out[i] = lo.to_u8()
+    (out, i + 1u64)
+}
+
+@inline
+pub fn encode_i16_buf(v: i16) -> ([u8; 3], u64) { encode_u16_buf(zigzag_encode_i16(v)) }
+
+@inline
+pub fn encode_i32_buf(v: i32) -> ([u8; 5], u64) { encode_u32_buf(zigzag_encode_i32(v)) }
+
+@inline
+pub fn encode_i64_buf(v: i64) -> ([u8; 10], u64) { encode_u64_buf(zigzag_encode_i64(v)) }
+
+@inline
+pub fn encode_i128_buf(v: I128) -> ([u8; 19], u64) { encode_u128_buf(zigzag_encode_i128(v)) }
+
+/// Encode `v: u16` directly into `out`, returning bytes written (`1..=3`).
+@inline
+pub fn encode_u16_into(v: u16, mut out: [u8]) -> u64 fails { PostcardError } {
+    if v < 0x80u16 {
+        if out.len() < 1u64 { fail PostcardError.BufferFull { needed: 1u64, available: 0u64 } }
+        out[0u64] = v.to_u8()
+        return 1u64
+    }
+    let (tmp, n) = encode_u16_buf(v)
+    if out.len() < n { fail PostcardError.BufferFull { needed: n, available: out.len() } }
+    for i in 0u64..n { out[i] = tmp[i] }
+    n
+}
+
+/// Encode `v: u32` directly into `out`, returning bytes written (`1..=5`).
+@inline
+pub fn encode_u32_into(v: u32, mut out: [u8]) -> u64 fails { PostcardError } {
+    if v < 0x80u32 {
+        if out.len() < 1u64 { fail PostcardError.BufferFull { needed: 1u64, available: 0u64 } }
+        out[0u64] = v.to_u8()
+        return 1u64
+    }
+    let (tmp, n) = encode_u32_buf(v)
+    if out.len() < n { fail PostcardError.BufferFull { needed: n, available: out.len() } }
+    for i in 0u64..n { out[i] = tmp[i] }
+    n
+}
+
+/// Encode `v: u64` directly into `out`, returning bytes written (`1..=10`).
+@inline
+pub fn encode_u64_into(v: u64, mut out: [u8]) -> u64 fails { PostcardError } {
+    if v < 0x80u64 {
+        if out.len() < 1u64 { fail PostcardError.BufferFull { needed: 1u64, available: 0u64 } }
+        out[0u64] = v.to_u8()
+        return 1u64
+    }
+    let (tmp, n) = encode_u64_buf(v)
+    if out.len() < n { fail PostcardError.BufferFull { needed: n, available: out.len() } }
+    for i in 0u64..n { out[i] = tmp[i] }
+    n
+}
+
+/// Encode `v: U128` directly into `out`, returning bytes written (`1..=19`).
+@inline
+pub fn encode_u128_into(v: U128, mut out: [u8]) -> u64 fails { PostcardError } {
+    if v.hi == 0u64 && v.lo < 0x80u64 {
+        if out.len() < 1u64 { fail PostcardError.BufferFull { needed: 1u64, available: 0u64 } }
+        out[0u64] = v.lo.to_u8()
+        return 1u64
+    }
+    let (tmp, n) = encode_u128_buf(v)
+    if out.len() < n { fail PostcardError.BufferFull { needed: n, available: out.len() } }
+    for i in 0u64..n { out[i] = tmp[i] }
+    n
+}
+
+@inline
+pub fn encode_i16_into(v: i16, mut out: [u8]) -> u64 fails { PostcardError } {
+    encode_u16_into(zigzag_encode_i16(v), mut out)?
+}
+
+@inline
+pub fn encode_i32_into(v: i32, mut out: [u8]) -> u64 fails { PostcardError } {
+    encode_u32_into(zigzag_encode_i32(v), mut out)?
+}
+
+@inline
+pub fn encode_i64_into(v: i64, mut out: [u8]) -> u64 fails { PostcardError } {
+    encode_u64_into(zigzag_encode_i64(v), mut out)?
+}
+
+@inline
+pub fn encode_i128_into(v: I128, mut out: [u8]) -> u64 fails { PostcardError } {
+    encode_u128_into(zigzag_encode_i128(v), mut out)?
+}
+
+/// Append varint-encoded `u16` directly to `std.bytes.Bytes` with 1-byte inline fast path.
+@inline(always)
+pub fn push_varint_u16(mut dst: std.bytes.Bytes, v: u16) {
+    if v < 0x80u16 {
+        dst.push_byte(v.to_u8())
+        return
+    }
+    let (tmp, n) = encode_u16_buf(v)
+    dst.push_bytes(tmp[0u64..n])
+}
+
+/// Append varint-encoded `u32` directly to `std.bytes.Bytes` with 1-byte inline fast path.
+@inline(always)
+pub fn push_varint_u32(mut dst: std.bytes.Bytes, v: u32) {
+    if v < 0x80u32 {
+        dst.push_byte(v.to_u8())
+        return
+    }
+    let (tmp, n) = encode_u32_buf(v)
+    dst.push_bytes(tmp[0u64..n])
+}
+
+/// Append varint-encoded `u64` directly to `std.bytes.Bytes` with 1-byte inline fast path.
+@inline(always)
+pub fn push_varint_u64(mut dst: std.bytes.Bytes, v: u64) {
+    if v < 0x80u64 {
+        dst.push_byte(v.to_u8())
+        return
+    }
+    let (tmp, n) = encode_u64_buf(v)
+    dst.push_bytes(tmp[0u64..n])
+}
+
+/// Append varint-encoded `U128` directly to `std.bytes.Bytes` with 1-byte inline fast path.
+@inline(always)
+pub fn push_varint_u128(mut dst: std.bytes.Bytes, v: U128) {
+    if v.hi == 0u64 && v.lo < 0x80u64 {
+        dst.push_byte(v.lo.to_u8())
+        return
+    }
+    let (tmp, n) = encode_u128_buf(v)
+    dst.push_bytes(tmp[0u64..n])
+}
+
+@inline(always)
+pub fn push_varint_i16(mut dst: std.bytes.Bytes, v: i16) { push_varint_u16(mut dst, zigzag_encode_i16(v)) }
+
+@inline(always)
+pub fn push_varint_i32(mut dst: std.bytes.Bytes, v: i32) { push_varint_u32(mut dst, zigzag_encode_i32(v)) }
+
+@inline(always)
+pub fn push_varint_i64(mut dst: std.bytes.Bytes, v: i64) { push_varint_u64(mut dst, zigzag_encode_i64(v)) }
+
+@inline(always)
+pub fn push_varint_i128(mut dst: std.bytes.Bytes, v: I128) { push_varint_u128(mut dst, zigzag_encode_i128(v)) }
+
+// Convenience owned `Vec<u8>` varint encoders
+
+pub fn encode_u16(v: u16) -> Vec<u8> {
+    let (buf, n) = encode_u16_buf(v)
+    buf[0u64..n].to_vec()
+}
+
+pub fn encode_u32(v: u32) -> Vec<u8> {
+    let (buf, n) = encode_u32_buf(v)
+    buf[0u64..n].to_vec()
+}
+
+pub fn encode_u64(v: u64) -> Vec<u8> {
+    let (buf, n) = encode_u64_buf(v)
+    buf[0u64..n].to_vec()
+}
+
+pub fn encode_u128(v: U128) -> Vec<u8> {
+    let (buf, n) = encode_u128_buf(v)
+    buf[0u64..n].to_vec()
+}
+
+pub fn encode_i16(v: i16) -> Vec<u8> { encode_u16(zigzag_encode_i16(v)) }
+pub fn encode_i32(v: i32) -> Vec<u8> { encode_u32(zigzag_encode_i32(v)) }
+pub fn encode_i64(v: i64) -> Vec<u8> { encode_u64(zigzag_encode_i64(v)) }
+pub fn encode_i128(v: I128) -> Vec<u8> { encode_u128(zigzag_encode_i128(v)) }
+
+// ---------------------------------------------------------------------------
+// Strict zero-alloc LEB128 varint decoders (with 1-byte fast path)
+// ---------------------------------------------------------------------------
+
+/// Decode a Postcard `varint(u16)` from `src[at..]`, returning `(value, bytes_consumed)`.
+/// Rejects varints > 3 bytes or final byte `> 0x03`.
+@inline(always)
+pub fn decode_u16_at(src: [u8], at: u64) -> (u16, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    if at >= slen { fail PostcardError.UnexpectedEof { at } }
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u16(), 1u64)
+    }
+    decode_u16_multi(src, at, b0)?
+}
+
+@cold
+priv fn decode_u16_multi(src: [u8], at: u64, b0: u8) -> (u16, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    let out: u16 = (b0 & 0x7Fu8).to_u16()
+    if at + 1u64 >= slen { fail PostcardError.UnexpectedEof { at: slen } }
+    let b1: u8 = src[at + 1u64]
+    out = out | ((b1 & 0x7Fu8).to_u16() << 7u16)
+    if (b1 & 0x80u8) == 0u8 {
+        return (out, 2u64)
+    }
+    if at + 2u64 >= slen { fail PostcardError.UnexpectedEof { at: slen } }
+    let b2: u8 = src[at + 2u64]
+    if (b2 & 0x80u8) != 0u8 || b2 > VARINT_LAST_MAX_U16 {
+        fail PostcardError.BadVarint { at: at + 2u64 }
+    }
+    out = out | (b2.to_u16() << 14u16)
+    (out, 3u64)
+}
+
+/// Decode a Postcard `varint(u32)` from `src[at..]`, returning `(value, bytes_consumed)`.
+/// Rejects varints > 5 bytes or final byte `> 0x0F`.
+@inline(always)
+pub fn decode_u32_at(src: [u8], at: u64) -> (u32, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    if at >= slen { fail PostcardError.UnexpectedEof { at } }
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    decode_u32_multi(src, at, b0)?
+}
+
+@cold
+priv fn decode_u32_multi(src: [u8], at: u64, b0: u8) -> (u32, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    let out: u32 = (b0 & 0x7Fu8).to_u32()
+    let i: u64 = 1u64
+    while i < VARINT_MAX_U32 {
+        let idx: u64 = at + i
+        if idx >= slen { fail PostcardError.UnexpectedEof { at: slen } }
+        let b: u8 = src[idx]
+        if i == VARINT_MAX_U32 - 1u64 {
+            if (b & 0x80u8) != 0u8 || b > VARINT_LAST_MAX_U32 {
+                fail PostcardError.BadVarint { at: idx }
+            }
+            out = out | (b.to_u32() << 28u32)
+            return (out, VARINT_MAX_U32)
+        }
+        out = out | ((b & 0x7Fu8).to_u32() << (7u64 * i).to_u32())
+        if (b & 0x80u8) == 0u8 {
+            return (out, i + 1u64)
+        }
+        i += 1u64
+    }
+    fail PostcardError.BadVarint { at }
+}
+
+/// Decode a Postcard `varint(u64)` from `src[at..]`, returning `(value, bytes_consumed)`.
+/// Rejects varints > 10 bytes or final byte `> 0x01`.
+@inline(always)
+pub fn decode_u64_at(src: [u8], at: u64) -> (u64, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    if at >= slen { fail PostcardError.UnexpectedEof { at } }
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u64(), 1u64)
+    }
+    decode_u64_multi(src, at, b0)?
+}
+
+@cold
+priv fn decode_u64_multi(src: [u8], at: u64, b0: u8) -> (u64, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    let out: u64 = (b0 & 0x7Fu8).to_u64()
+    let i: u64 = 1u64
+    while i < VARINT_MAX_U64 {
+        let idx: u64 = at + i
+        if idx >= slen { fail PostcardError.UnexpectedEof { at: slen } }
+        let b: u8 = src[idx]
+        if i == VARINT_MAX_U64 - 1u64 {
+            if (b & 0x80u8) != 0u8 || b > VARINT_LAST_MAX_U64 {
+                fail PostcardError.BadVarint { at: idx }
+            }
+            out = out | (b.to_u64() << 63u64)
+            return (out, VARINT_MAX_U64)
+        }
+        out = out | ((b & 0x7Fu8).to_u64() << (7u64 * i))
+        if (b & 0x80u8) == 0u8 {
+            return (out, i + 1u64)
+        }
+        i += 1u64
+    }
+    fail PostcardError.BadVarint { at }
+}
+
+/// Decode a Postcard `varint(u128)` from `src[at..]`, returning `(value, bytes_consumed)`.
+/// Rejects varints > 19 bytes or final byte `> 0x03`.
+@inline(always)
+pub fn decode_u128_at(src: [u8], at: u64) -> (U128, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    if at >= slen { fail PostcardError.UnexpectedEof { at } }
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return (U128 { lo: b0.to_u64(), hi: 0u64 }, 1u64)
+    }
+    decode_u128_multi(src, at, b0)?
+}
+
+@cold
+priv fn decode_u128_multi(src: [u8], at: u64, b0: u8) -> (U128, u64) fails { PostcardError } {
+    let slen: u64 = src.len()
+    let lo: u64 = (b0 & 0x7Fu8).to_u64()
+    let hi: u64 = 0u64
+    let i: u64 = 1u64
+    while i < VARINT_MAX_U128 {
+        let idx: u64 = at + i
+        if idx >= slen { fail PostcardError.UnexpectedEof { at: slen } }
+        let b: u8 = src[idx]
+        let payload: u64 = (b & 0x7Fu8).to_u64()
+        let shift: u64 = 7u64 * i
+        if i == VARINT_MAX_U128 - 1u64 {
+            if (b & 0x80u8) != 0u8 || b > VARINT_LAST_MAX_U128 {
+                fail PostcardError.BadVarint { at: idx }
+            }
+            hi = hi | (payload << 62u64)
+            return (U128 { lo, hi }, VARINT_MAX_U128)
+        } else if shift < 63u64 {
+            lo = lo | (payload << shift)
+        } else if shift == 63u64 {
+            lo = lo | ((payload & 1u64) << 63u64)
+            hi = hi | (payload >> 1u64)
+        } else {
+            hi = hi | (payload << (shift - 64u64))
+        }
+        if (b & 0x80u8) == 0u8 {
+            return (U128 { lo, hi }, i + 1u64)
+        }
+        i += 1u64
+    }
+    fail PostcardError.BadVarint { at }
+}
+
+/// Decode a `varint(u16)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_u16(src: [u8]) -> (u16, u64) fails { PostcardError } {
+    decode_u16_at(src, 0u64)?
+}
+
+/// Decode a `varint(u32)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_u32(src: [u8]) -> (u32, u64) fails { PostcardError } {
+    decode_u32_at(src, 0u64)?
+}
+
+/// Decode a `varint(u64)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_u64(src: [u8]) -> (u64, u64) fails { PostcardError } {
+    decode_u64_at(src, 0u64)?
+}
+
+/// Decode a `varint(u128)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_u128(src: [u8]) -> (U128, u64) fails { PostcardError } {
+    decode_u128_at(src, 0u64)?
+}
+
+/// Decode a ZigZag `varint(i16)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_i16(src: [u8]) -> (i16, u64) fails { PostcardError } {
+    let (u, n) = decode_u16_at(src, 0u64)?
+    (zigzag_decode_i16(u), n)
+}
+
+/// Decode a ZigZag `varint(i32)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_i32(src: [u8]) -> (i32, u64) fails { PostcardError } {
+    let (u, n) = decode_u32_at(src, 0u64)?
+    (zigzag_decode_i32(u), n)
+}
+
+/// Decode a ZigZag `varint(i64)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_i64(src: [u8]) -> (i64, u64) fails { PostcardError } {
+    let (u, n) = decode_u64_at(src, 0u64)?
+    (zigzag_decode_i64(u), n)
+}
+
+/// Decode a ZigZag `varint(i128)` from the start of `src`, returning `(value, bytes_consumed)`.
+@inline
+pub fn decode_i128(src: [u8]) -> (I128, u64) fails { PostcardError } {
+    let (u, n) = decode_u128_at(src, 0u64)?
+    (zigzag_decode_i128(u), n)
+}

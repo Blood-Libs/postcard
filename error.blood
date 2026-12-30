@@ -1,0 +1,43 @@
+/// Error definitions for the `postcard` wire format, COBS framing, CRC32 verification,
+/// and dynamic schema serialization/deserialization.
+namespace postcard
+
+/// All recoverable failure modes across Postcard wire decoding, varint validation,
+/// COBS framing, CRC32 integrity verification, and dynamic schema operations.
+@derive(Copy, Eq, Show)
+pub enum PostcardError {
+    /// Input ended before the expected value, varint continuation, length-prefixed payload,
+    /// or CRC32 trailer was complete.
+    UnexpectedEof { pub at: u64 }
+    /// A varint exceeded the type's maximum byte length or had overflow bits set in its final byte.
+    BadVarint { pub at: u64 }
+    /// A `bool` byte was neither `0x00` (`false`) nor `0x01` (`true`).
+    BadBool { pub at: u64, pub byte: u8 }
+    /// An `Option` discriminant byte was neither `0x00` (`None`) nor `0x01` (`Some`).
+    BadOption { pub at: u64, pub byte: u8 }
+    /// A `char` payload was empty, longer than 4 bytes, invalid UTF-8, or contained more than one scalar.
+    BadChar { pub at: u64 }
+    /// A `str` payload contained ill-formed UTF-8 bytes.
+    BadUtf8 { pub at: u64 }
+    /// Caller attempted to serialize a `u32` codepoint that is a UTF-16 surrogate or `> U+10FFFF`.
+    InvalidChar { pub codepoint: u32 }
+    /// Destination buffer did not have enough space for the encoded output.
+    BufferFull { pub needed: u64, pub available: u64 }
+    /// A configured safety or anti-OOM limit (`max_bytes_len`, `max_seq_len`, `max_depth`,
+    /// `max_zsts`, or `max_input_len`) was exceeded.
+    LimitExceeded { pub limit: u64, pub actual: u64 }
+    /// Exact decoding expected all input bytes to be consumed, but trailing bytes remained.
+    TrailingBytes { pub remaining: u64 }
+    /// COBS input was empty or consisted solely of `0x00` sentinel bytes.
+    CobsNoFrame
+    /// COBS frame contained a zero code byte or a block extending past the end of the frame.
+    CobsInvalidFrame { pub at: u64 }
+    /// COBS stream ended before a terminating `0x00` sentinel byte was observed.
+    CobsTruncated
+    /// CRC32 checksum verification failed.
+    CrcMismatch { pub expected: u32, pub actual: u32 }
+    /// Dynamic value shape or type did not match the supplied `SchemaType`.
+    SchemaMismatch
+    /// Enum discriminant index did not correspond to any known variant.
+    InvalidVariant { pub index: u32 }
+}

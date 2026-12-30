@@ -1,0 +1,321 @@
+/// Fixed-width 128-bit unsigned (`U128`) and two's-complement signed (`I128`) integers
+/// implemented in pure Blood (`lo`, `hi` `u64` halves, 16-byte `Copy` values).
+///
+/// Used for full Postcard `u128`/`i128` varint & ZigZag wire parity, fixed-width `fixint`
+/// codecs, and `postcard-schema` v3 128-bit FNV-1a key hashing with zero external dependencies.
+namespace postcard
+
+/// A 128-bit unsigned integer (`hi * 2^64 + lo`).
+@derive(Copy, Eq, Hash, Default)
+pub struct U128 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const U128.ZERO: U128 = U128 { lo: 0u64, hi: 0u64 }
+pub const U128.ONE: U128 = U128 { lo: 1u64, hi: 0u64 }
+pub const U128.MIN: U128 = U128 { lo: 0u64, hi: 0u64 }
+pub const U128.MAX: U128 = U128 { lo: std.u64.MAX, hi: std.u64.MAX }
+
+impl std.Ord for U128 {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.hi != b.hi {
+            if a.hi < b.hi { .Less } else { .Greater }
+        } else if a.lo != b.lo {
+            if a.lo < b.lo { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Formats an unsigned 128-bit integer `(hi, lo)` in base 10 into `s` using pure 64-bit arithmetic.
+priv fn push_u128_dec(hi_in: u64, lo_in: u64, mut s: str) {
+    if hi_in == 0u64 {
+        std.text.push_u64(mut s, lo_in)
+        return
+    }
+    let digits: [u8; 40] = [0u8; 40]
+    let count: u64 = 0u64
+    let hi: u64 = hi_in
+    let lo: u64 = lo_in
+    while hi != 0u64 || lo != 0u64 {
+        let q_hi: u64 = hi / 10u64
+        let r_hi: u64 = hi % 10u64
+        // Divide `(r_hi * 2^64 + lo)` by 10 (`r_hi < 10`, so `n_hi` fits in `u64`).
+        let n_hi: u64 = (r_hi << 32u64) | (lo >> 32u64)
+        let q_mid: u64 = n_hi / 10u64
+        let r_mid: u64 = n_hi % 10u64
+        let n_lo: u64 = (r_mid << 32u64) | (lo & 0xFFFF_FFFFu64)
+        let q_lo: u64 = (q_mid << 32u64) | (n_lo / 10u64)
+        let rem: u64 = n_lo % 10u64
+        digits[count] = (48u64 + rem).to_u8()
+        count += 1u64
+        hi = q_hi
+        lo = q_lo
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    loop (i: u64 = count) {
+        if i == 0u64 { break }
+        let idx: u64 = i - 1u64
+        buf.push_byte(digits[idx])
+        continue(idx)
+    }
+    s.push(buf.to_str() ?? "")
+}
+
+impl std.Show for U128 {
+    fn show(x: Self, mut s: str) {
+        push_u128_dec(x.hi, x.lo, mut s)
+    }
+}
+
+@inline
+pub fn U128.zero() -> U128 { U128.ZERO }
+
+@inline
+pub fn U128.from_u64(v: u64) -> U128 { U128 { lo: v, hi: 0u64 } }
+
+@inline
+pub fn U128.from_halves(hi: u64, lo: u64) -> U128 { U128 { lo, hi } }
+
+@inline
+pub fn U128.is_zero(x: U128) -> bool { (x.lo | x.hi) == 0u64 }
+
+@inline
+pub fn U128.from_le_bytes(b: [u8; 16]) -> U128 {
+    U128 {
+        lo: std.bytes.load_u64_le(b, 0u64),
+        hi: std.bytes.load_u64_le(b, 8u64),
+    }
+}
+
+@inline
+pub fn U128.to_le_bytes(x: U128) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let lo: u64 = x.lo
+    let hi: u64 = x.hi
+    out[0u64] = (lo & 0xFFu64).to_u8()
+    out[1u64] = ((lo >> 8u64) & 0xFFu64).to_u8()
+    out[2u64] = ((lo >> 16u64) & 0xFFu64).to_u8()
+    out[3u64] = ((lo >> 24u64) & 0xFFu64).to_u8()
+    out[4u64] = ((lo >> 32u64) & 0xFFu64).to_u8()
+    out[5u64] = ((lo >> 40u64) & 0xFFu64).to_u8()
+    out[6u64] = ((lo >> 48u64) & 0xFFu64).to_u8()
+    out[7u64] = ((lo >> 56u64) & 0xFFu64).to_u8()
+    out[8u64] = (hi & 0xFFu64).to_u8()
+    out[9u64] = ((hi >> 8u64) & 0xFFu64).to_u8()
+    out[10u64] = ((hi >> 16u64) & 0xFFu64).to_u8()
+    out[11u64] = ((hi >> 24u64) & 0xFFu64).to_u8()
+    out[12u64] = ((hi >> 32u64) & 0xFFu64).to_u8()
+    out[13u64] = ((hi >> 40u64) & 0xFFu64).to_u8()
+    out[14u64] = ((hi >> 48u64) & 0xFFu64).to_u8()
+    out[15u64] = ((hi >> 56u64) & 0xFFu64).to_u8()
+    out
+}
+
+@inline
+pub fn U128.from_be_bytes(b: [u8; 16]) -> U128 {
+    U128 {
+        lo: std.bytes.load_u64_be(b, 8u64),
+        hi: std.bytes.load_u64_be(b, 0u64),
+    }
+}
+
+@inline
+pub fn U128.to_be_bytes(x: U128) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let hi: u64 = x.hi
+    let lo: u64 = x.lo
+    out[0u64] = ((hi >> 56u64) & 0xFFu64).to_u8()
+    out[1u64] = ((hi >> 48u64) & 0xFFu64).to_u8()
+    out[2u64] = ((hi >> 40u64) & 0xFFu64).to_u8()
+    out[3u64] = ((hi >> 32u64) & 0xFFu64).to_u8()
+    out[4u64] = ((hi >> 24u64) & 0xFFu64).to_u8()
+    out[5u64] = ((hi >> 16u64) & 0xFFu64).to_u8()
+    out[6u64] = ((hi >> 8u64) & 0xFFu64).to_u8()
+    out[7u64] = (hi & 0xFFu64).to_u8()
+    out[8u64] = ((lo >> 56u64) & 0xFFu64).to_u8()
+    out[9u64] = ((lo >> 48u64) & 0xFFu64).to_u8()
+    out[10u64] = ((lo >> 40u64) & 0xFFu64).to_u8()
+    out[11u64] = ((lo >> 32u64) & 0xFFu64).to_u8()
+    out[12u64] = ((lo >> 24u64) & 0xFFu64).to_u8()
+    out[13u64] = ((lo >> 16u64) & 0xFFu64).to_u8()
+    out[14u64] = ((lo >> 8u64) & 0xFFu64).to_u8()
+    out[15u64] = (lo & 0xFFu64).to_u8()
+    out
+}
+
+@inline
+pub fn U128.wrapping_add(a: U128, b: U128) -> U128 {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b.lo, false)
+    let (hi, _) = std.u64.carrying_add(a.hi, b.hi, carry)
+    U128 { lo, hi }
+}
+
+@inline
+pub fn U128.wrapping_sub(a: U128, b: U128) -> U128 {
+    let (lo, borrow) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, _) = std.u64.borrowing_sub(a.hi, b.hi, borrow)
+    U128 { lo, hi }
+}
+
+@inline
+@overflow(wrap)
+pub fn U128.wrapping_mul(a: U128, b: U128) -> U128 {
+    let p: std.u64.Wide = a.lo.mul_wide(b.lo)
+    let hi: u64 = p.hi + a.lo * b.hi + a.hi * b.lo
+    U128 { lo: p.lo, hi }
+}
+
+@inline
+pub fn U128.bit_xor(a: U128, b: U128) -> U128 {
+    U128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+@inline
+pub fn U128.bit_or(a: U128, b: U128) -> U128 {
+    U128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+@inline
+pub fn U128.bit_and(a: U128, b: U128) -> U128 {
+    U128 { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
+@inline
+pub fn U128.shl(x: U128, shift: u64) -> U128 {
+    let s: u64 = shift & 127u64
+    if s == 0u64 {
+        x
+    } else if s < 64u64 {
+        U128 { lo: x.lo << s, hi: (x.hi << s) | (x.lo >> (64u64 - s)) }
+    } else {
+        U128 { lo: 0u64, hi: x.lo << (s - 64u64) }
+    }
+}
+
+@inline
+pub fn U128.shr(x: U128, shift: u64) -> U128 {
+    let s: u64 = shift & 127u64
+    if s == 0u64 {
+        x
+    } else if s < 64u64 {
+        U128 { lo: (x.lo >> s) | (x.hi << (64u64 - s)), hi: x.hi >> s }
+    } else {
+        U128 { lo: x.hi >> (s - 64u64), hi: 0u64 }
+    }
+}
+
+@inline
+pub fn U128.leading_zeros(x: U128) -> u64 {
+    if x.hi != 0u64 {
+        x.hi.leading_zeros()
+    } else {
+        64u64 + x.lo.leading_zeros()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I128 — 128-bit two's-complement signed integer
+// ---------------------------------------------------------------------------
+
+/// A 128-bit two's-complement signed integer stored as `(lo, hi)` `u64` words.
+@derive(Copy, Eq, Hash, Default)
+pub struct I128 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const I128.ZERO: I128 = I128 { lo: 0u64, hi: 0u64 }
+pub const I128.ONE: I128 = I128 { lo: 1u64, hi: 0u64 }
+pub const I128.NEG_ONE: I128 = I128 { lo: std.u64.MAX, hi: std.u64.MAX }
+pub const I128.MIN: I128 = I128 { lo: 0u64, hi: 0x8000_0000_0000_0000u64 }
+pub const I128.MAX: I128 = I128 { lo: std.u64.MAX, hi: 0x7FFF_FFFF_FFFF_FFFFu64 }
+
+impl std.Ord for I128 {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ah: i64 = a.hi.to_i64()
+        let bh: i64 = b.hi.to_i64()
+        if ah != bh {
+            if ah < bh { .Less } else { .Greater }
+        } else if a.lo != b.lo {
+            if a.lo < b.lo { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Show for I128 {
+    fn show(x: Self, mut s: str) {
+        if x.is_negative() {
+            s.push("-")
+            let mag: U128 = U128.wrapping_sub(U128.ZERO, U128 { lo: x.lo, hi: x.hi })
+            push_u128_dec(mag.hi, mag.lo, mut s)
+        } else {
+            push_u128_dec(x.hi, x.lo, mut s)
+        }
+    }
+}
+
+@inline
+pub fn I128.zero() -> I128 { I128.ZERO }
+
+@inline
+pub fn I128.from_i64(v: i64) -> I128 {
+    let hi: u64 = if v < 0i64 { std.u64.MAX } else { 0u64 }
+    I128 { lo: v.to_u64(), hi }
+}
+
+@inline
+pub fn I128.from_halves(hi: u64, lo: u64) -> I128 { I128 { lo, hi } }
+
+@inline
+pub fn I128.from_u128_bits(u: U128) -> I128 { I128 { lo: u.lo, hi: u.hi } }
+
+@inline
+pub fn I128.to_u128_bits(x: I128) -> U128 { U128 { lo: x.lo, hi: x.hi } }
+
+@inline
+pub fn I128.is_negative(x: I128) -> bool { (x.hi >> 63u64) != 0u64 }
+
+@inline
+pub fn I128.wrapping_add(a: I128, b: I128) -> I128 {
+    let s: U128 = U128.wrapping_add(U128 { lo: a.lo, hi: a.hi }, U128 { lo: b.lo, hi: b.hi })
+    I128 { lo: s.lo, hi: s.hi }
+}
+
+@inline
+pub fn I128.wrapping_sub(a: I128, b: I128) -> I128 {
+    let d: U128 = U128.wrapping_sub(U128 { lo: a.lo, hi: a.hi }, U128 { lo: b.lo, hi: b.hi })
+    I128 { lo: d.lo, hi: d.hi }
+}
+
+@inline
+pub fn I128.from_le_bytes(b: [u8; 16]) -> I128 {
+    I128.from_u128_bits(U128.from_le_bytes(b))
+}
+
+@inline
+pub fn I128.to_le_bytes(x: I128) -> [u8; 16] {
+    U128.to_le_bytes(x.to_u128_bits())
+}
+
+@inline
+pub fn I128.from_be_bytes(b: [u8; 16]) -> I128 {
+    I128.from_u128_bits(U128.from_be_bytes(b))
+}
+
+@inline
+pub fn I128.to_be_bytes(x: I128) -> [u8; 16] {
+    U128.to_be_bytes(x.to_u128_bits())
+}

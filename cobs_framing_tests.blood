@@ -1,0 +1,575 @@
+/// Conformance tests for COBS framing, `CobsAccumulator`, CRC32 (IEEE & Castagnoli),
+/// all official Postcard framing envelopes, single-bit corruption detection, and
+/// `@budget(max_heap_allocs: 0)` proofs.
+///
+/// Ports all vectors from `postcard-cobs/tests/frames.rs`, `accumulator.rs`, `ser.rs`, `de.rs`,
+/// and Wikipedia COBS reference tables.
+namespace postcard
+
+// ---------------------------------------------------------------------------
+// Helpers for building COBS test vectors
+// ---------------------------------------------------------------------------
+
+priv fn byte_range(lo: u8, hi: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>((hi - lo).to_u64() + 1u64)
+    let cur: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while cur <= end {
+        out.push(cur.to_u8())
+        cur += 1u64
+    }
+    out
+}
+
+priv fn concat2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+priv fn concat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out.into_vec()
+}
+
+priv fn repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    Vec.filled<u8>(n, b)
+}
+
+/// Bitwise reference CRC32C (Castagnoli `0x82F63B78`) oracle for validating slicing-by-4.
+priv fn crc32c_bitwise_oracle(seed: u32, data: [u8]) -> u32 {
+    let c: u32 = seed ^ 0xFFFF_FFFFu32
+    for i in 0u64..data.len() {
+        c = c ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0x82F6_3B78u32
+            } else {
+                c = c >> 1u32
+            }
+        }
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+/// Check exact COBS encode/decode/in-place/buffer-bounds parity for `(message, expected_frame_with_00)`.
+priv fn check_cobs_vector(msg: [u8], expected_frame: [u8]) fails { PostcardError } {
+    assert expected_frame.len() <= cobs_max_frame_len(msg.len())
+    assert expected_frame.len() - 1u64 <= cobs_max_encoding_len(msg.len())
+
+    // Owned with sentinel
+    let frame: Vec<u8> = cobs_encode_with_sentinel(msg)
+    assert std.bytes.eq(frame.view_of(), expected_frame)
+
+    // Owned without sentinel
+    let raw: Vec<u8> = cobs_encode(msg)
+    assert std.bytes.eq(raw.view_of(), expected_frame[0u64..expected_frame.len() - 1u64])
+
+    // Decode owned (both with and without sentinel)
+    assert std.bytes.eq(cobs_decode(frame.view_of())?.view_of(), msg)
+    assert std.bytes.eq(cobs_decode(raw.view_of())?.view_of(), msg)
+
+    // Decode in place on raw frame
+    let copy: Vec<u8> = raw.clone()
+    let dec_len: u64 = {
+        let s: [u8] = copy.slice_mut(0u64, copy.len())
+        cobs_decode_in_place(mut s)?
+    }
+    assert std.bytes.eq(copy.view_of()[0u64..dec_len], msg)
+
+    // Exact boundary check on `cobs_encode_into_with_sentinel` (too small vs exact + canary byte)
+    let flen: u64 = expected_frame.len()
+    let short_buf: Vec<u8> = Vec.filled<u8>(flen - 1u64, 0xEEu8)
+    let short_res = try {
+        let s: [u8] = short_buf.slice_mut(0u64, flen - 1u64)
+        cobs_encode_into_with_sentinel(msg, mut s)?
+    }
+    assert short_res.is_err()
+
+    let exact_buf: Vec<u8> = Vec.filled<u8>(flen + 1u64, 0xEEu8)
+    let written: u64 = {
+        let s: [u8] = exact_buf.slice_mut(0u64, flen)
+        cobs_encode_into_with_sentinel(msg, mut s)?
+    }
+    assert written == flen
+    assert std.bytes.eq(exact_buf.view_of()[0u64..flen], expected_frame)
+    assert exact_buf[flen] == 0xEEu8
+}
+
+// ---------------------------------------------------------------------------
+// COBS Wikipedia & `postcard-cobs/tests/frames.rs` vectors
+// ---------------------------------------------------------------------------
+
+test "cobs: max_encoding_len and max_frame_len exact values and saturation" {
+    assert cobs_max_encoding_len(0u64) == 1u64
+    assert cobs_max_encoding_len(1u64) == 2u64
+    assert cobs_max_encoding_len(254u64) == 255u64
+    assert cobs_max_encoding_len(255u64) == 257u64
+    assert cobs_max_encoding_len(std.u64.MAX) == std.u64.MAX
+
+    assert cobs_max_frame_len(0u64) == 2u64
+    assert cobs_max_frame_len(254u64) == 256u64
+    assert cobs_max_frame_len(255u64) == 258u64
+    assert cobs_max_frame_len(std.u64.MAX) == std.u64.MAX
+    assert cobs_max_frame_len(std.u64.MAX - 1u64) == std.u64.MAX
+}
+
+test "cobs: Wikipedia and postcard-cobs/tests/frames.rs vectors" {
+    check_cobs_vector(b"", b"\x01\x00")?
+    check_cobs_vector(b"\x00", b"\x01\x01\x00")?
+    check_cobs_vector(b"\x00\x00", b"\x01\x01\x01\x00")?
+    check_cobs_vector(b"\x11", b"\x02\x11\x00")?
+    check_cobs_vector(b"\x11\x00", b"\x02\x11\x01\x00")?
+    check_cobs_vector(b"\x00\x11", b"\x01\x02\x11\x00")?
+    check_cobs_vector(b"\x00\x11\x00", b"\x01\x02\x11\x01\x00")?
+    check_cobs_vector(b"\x11\x22\x00\x33", b"\x03\x11\x22\x02\x33\x00")?
+    check_cobs_vector(b"\x11\x22\x33\x44", b"\x05\x11\x22\x33\x44\x00")?
+    check_cobs_vector(b"\x11\x00\x00\x00", b"\x02\x11\x01\x01\x01\x00")?
+    check_cobs_vector(b"\x11\x00\x00\x22", b"\x02\x11\x01\x02\x22\x00")?
+    check_cobs_vector(b"\xFF\x01\x00\xFE", b"\x03\xFF\x01\x02\xFE\x00")?
+
+    // Wikipedia 254/255 run cases
+    let r_01_fe: Vec<u8> = byte_range(0x01u8, 0xFEu8)
+    check_cobs_vector(r_01_fe.view_of(), concat3(b"\xFF", r_01_fe.view_of(), b"\x00").view_of())?
+
+    let zero_r_01_fe: Vec<u8> = concat2(b"\x00", r_01_fe.view_of())
+    check_cobs_vector(zero_r_01_fe.view_of(), concat3(b"\x01\xFF", r_01_fe.view_of(), b"\x00").view_of())?
+
+    let r_01_ff: Vec<u8> = byte_range(0x01u8, 0xFFu8)
+    check_cobs_vector(r_01_ff.view_of(), concat3(b"\xFF", r_01_fe.view_of(), b"\x02\xFF\x00").view_of())?
+
+    let r_02_ff: Vec<u8> = byte_range(0x02u8, 0xFFu8)
+    check_cobs_vector(
+        concat2(r_02_ff.view_of(), b"\x00").view_of(),
+        concat3(b"\xFF", r_02_ff.view_of(), b"\x01\x01\x00").view_of(),
+    )?
+
+    let r_03_ff: Vec<u8> = byte_range(0x03u8, 0xFFu8)
+    check_cobs_vector(
+        concat2(r_03_ff.view_of(), b"\x00\x01").view_of(),
+        concat3(b"\xFE", r_03_ff.view_of(), b"\x02\x01\x00").view_of(),
+    )?
+
+    // `frames.rs` R253 / R254 combinations
+    let r253: Vec<u8> = repeat_byte(0xAAu8, 253u64)
+    let r254: Vec<u8> = repeat_byte(0xAAu8, 254u64)
+    check_cobs_vector(r253.view_of(), concat3(b"\xFE", r253.view_of(), b"\x00").view_of())?
+    check_cobs_vector(
+        concat2(r253.view_of(), b"\x00").view_of(),
+        concat3(b"\xFE", r253.view_of(), b"\x01\x00").view_of(),
+    )?
+    check_cobs_vector(r254.view_of(), concat3(b"\xFF", r254.view_of(), b"\x00").view_of())?
+    check_cobs_vector(
+        concat2(r254.view_of(), b"\x00").view_of(),
+        concat3(b"\xFF", r254.view_of(), b"\x01\x01\x00").view_of(),
+    )?
+    check_cobs_vector(
+        concat2(r254.view_of(), b"\x00\x11").view_of(),
+        concat3(b"\xFF", r254.view_of(), b"\x01\x02\x11\x00").view_of(),
+    )?
+    check_cobs_vector(
+        concat2(r254.view_of(), r254.view_of()).view_of(),
+        concat3(
+            concat2(b"\xFF", r254.view_of()).view_of(),
+            concat2(b"\xFF", r254.view_of()).view_of(),
+            b"\x00",
+        ).view_of(),
+    )?
+    check_cobs_vector(
+        concat3(r254.view_of(), b"\x00", r254.view_of()).view_of(),
+        concat3(
+            concat2(b"\xFF", r254.view_of()).view_of(),
+            concat2(b"\x01\xFF", r254.view_of()).view_of(),
+            b"\x00",
+        ).view_of(),
+    )?
+}
+
+test "cobs: postcard 1.x trailing empty block and malformed frame errors" {
+    // postcard 1.x extra empty block after full 254-byte run: [0xFF, R254, 0x01, 0x00]
+    let r254: Vec<u8> = repeat_byte(0xAAu8, 254u64)
+    let legacy: Vec<u8> = concat3(b"\xFF", r254.view_of(), b"\x01\x00")
+    let (decoded, rest) = cobs_take_frame(legacy.view_of())?
+    assert decoded == r254 && rest.len() == 0u64
+
+    // NoFrame cases
+    let empty_streams: Vec<Vec<u8>> = [Vec.new<u8>(), b"\x00".to_vec(), b"\x00\x00\x00".to_vec()]
+    for empty_stream in empty_streams {
+        assert (try cobs_take_frame(empty_stream.view_of())) == .Err(PostcardError.CobsNoFrame)
+    }
+
+    // Truncated cases
+    assert (try cobs_take_frame(b"\x02\x11")) == .Err(PostcardError.CobsTruncated)
+    assert (try cobs_take_frame(b"\x00\x00\x05\x03Hi!")) == .Err(PostcardError.CobsTruncated)
+
+    // InvalidFrame cases (and verify remainder preserved in `cobs_take_frame_in_place`)
+    let bad_frames: Vec<Vec<u8>> = [
+        b"\x02\x00".to_vec(),
+        b"\x03\x11\x00".to_vec(),
+        b"\xFE\x11\x00".to_vec(),
+        b"\xFF\x11\x00".to_vec(),
+        b"\x02\x11\x03\x22\x00".to_vec(),
+        b"\x01\x02\x00".to_vec(),
+    ]
+    for bad in bad_frames {
+        let copy: Vec<u8> = bad.clone()
+        let s: [u8] = copy.slice_mut(0u64, copy.len())
+        match cobs_take_frame_in_place(mut s) {
+            .InvalidFrame { consumed, .. } => assert consumed == bad.len(),
+            _ => assert false,
+        }
+    }
+
+    // Bad block overrunning into next frame leaves next frame intact in remainder
+    let two: Vec<u8> = b"\x03\x11\x00\x02\x22\x00".to_vec()
+    let c1: u64 = {
+        let s: [u8] = two.slice_mut(0u64, two.len())
+        match cobs_take_frame_in_place(mut s) {
+            .InvalidFrame { consumed, .. } => consumed,
+            _ => { assert false; 0u64 },
+        }
+    }
+    assert c1 == 3u64
+    let (next_val, next_rest) = cobs_take_frame(two.view_of()[c1..two.len()])?
+    assert std.bytes.eq(next_val.view_of(), b"\x22") && next_rest.len() == 0u64
+
+    // Direct `cobs_decode_in_place` rejects embedded zero code bytes
+    let z0: [u8; 1] = [0u8]
+    assert (try cobs_decode_in_place(mut z0)) == .Err(PostcardError.CobsInvalidFrame { at: 0u64 })
+    let z1: [u8; 3] = [2u8, 1u8, 0u8]
+    assert (try cobs_decode_in_place(mut z1)) == .Err(PostcardError.CobsInvalidFrame { at: 2u64 })
+}
+
+// ---------------------------------------------------------------------------
+// CobsAccumulator — chunk-arbitrary parity with `cobs_take_frame_in_place`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum AccOutcome {
+    OverFull
+    Invalid
+    Ok(Vec<u8>)
+}
+
+/// Reference oracle walking `stream` with `cobs_take_frame_in_place` at capacity `cap`.
+priv fn walk_stream_oracle(stream: [u8], cap: u64) -> Vec<AccOutcome> {
+    let items: Vec<AccOutcome> = Vec.new<AccOutcome>()
+    let buf: Vec<u8> = stream.to_vec()
+    let pos: u64 = 0u64
+    let n: u64 = buf.len()
+    while pos < n {
+        // Count leading zeros and raw frame length before mutating
+        let z0: u64 = pos
+        while z0 < n && buf[z0] == 0u8 { z0 += 1u64 }
+        if z0 == n { break }
+        let sent: u64 = std.bytes.find_byte(buf.view_of(), z0, n, 0u8)
+        if sent == n { break }
+        let raw_len: u64 = sent - z0
+        let slice_m: [u8] = buf.slice_mut(pos, n)
+        match cobs_take_frame_in_place(mut slice_m) {
+            .NoFrame { .. } | .Truncated { .. } => break,
+            .InvalidFrame { consumed, .. } => {
+                if raw_len > cap {
+                    items.push(.OverFull)
+                } else {
+                    items.push(.Invalid)
+                }
+                pos += consumed
+            },
+            .Ready { start, len, consumed } => {
+                if raw_len > cap {
+                    items.push(.OverFull)
+                } else {
+                    items.push(.Ok(buf.view_of()[pos + start..pos + start + len].to_vec()))
+                }
+                pos += consumed
+            },
+        }
+    }
+    items
+}
+
+/// Feed `stream` into `CobsAccumulator.with_capacity(cap)` in chunks of size `chunk_size`.
+priv fn run_accumulator(stream: [u8], cap: u64, chunk_size: u64) -> Vec<AccOutcome> {
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(cap)
+    let items: Vec<AccOutcome> = Vec.new<AccOutcome>()
+    let offset: u64 = 0u64
+    let n: u64 = stream.len()
+    while offset < n {
+        let end: u64 = if offset + chunk_size <= n { offset + chunk_size } else { n }
+        let win: [u8] = stream[offset..end]
+        while win.len() > 0u64 {
+            match acc.feed_raw(win) {
+                .Consumed => break,
+                .OverFull { consumed } => {
+                    items.push(.OverFull)
+                    win = win[consumed..win.len()]
+                },
+                .FrameError { consumed, .. } => {
+                    items.push(.Invalid)
+                    win = win[consumed..win.len()]
+                },
+                .Ready { frame_len, consumed } => {
+                    items.push(.Ok(acc.frame_bytes(frame_len).to_vec()))
+                    win = win[consumed..win.len()]
+                },
+            }
+        }
+        offset = end
+    }
+    items
+}
+
+test "cobs: CobsAccumulator matches take_frame across all chunk sizes and edge cases (incl. #311)" {
+    let cases: Vec<Vec<u8>> = [
+        Vec.new<u8>(),
+        b"\x00\x00\x00".to_vec(),
+        b"\x02\x11\x00\x00\x00\x01\x00\x01\x00\x03\x22\x33\x01\x00".to_vec(),
+        b"\x03\x11\x00\x02\x22\x00".to_vec(),
+        b"\x02\x00\x02\x22\x00".to_vec(),
+        b"\xFF\x11\x00\x00\x02\x22\x00".to_vec(),
+        b"\x02\x11\x03\x22\x00\x01\x00".to_vec(),
+        b"\x02\x00\x05\x11\x00\x02\x22\x00".to_vec(),
+        b"\x04\x11\x22\x33\x00\x01\x00".to_vec(),
+        b"\x01\x01\x01\x01\x00\x01\x00".to_vec(),
+        b"\x02\x11\x04\x22\x33\x44\x00\x00\x01\x00".to_vec(),
+        // Upstream issue #311: oversized frame tail must NOT decode as a separate message
+        b"\x09\x01\x01\x01\x01\x01\x01\x02\x11\x00\x02\x22\x00".to_vec(),
+        b"\x04\x11\x22\x05\x33\x00\x01\x00".to_vec(),
+        b"\x02\x11\x00\x03\x22".to_vec(),
+        b"\x02\x11\x00\x04\x22\x33\x44".to_vec(),
+        b"\x02\x11\x00\x01".to_vec(),
+    ]
+    for c in cases {
+        for cap in [0u64, 1u64, 2u64, 8u64] {
+            let want: Vec<AccOutcome> = walk_stream_oracle(c.view_of(), cap)
+            let max_chunk: u64 = if c.len() > 0u64 { c.len() } else { 1u64 }
+            for chunk in 1u64..=max_chunk {
+                let got: Vec<AccOutcome> = run_accumulator(c.view_of(), cap, chunk)
+                assert got == want
+            }
+        }
+    }
+
+    // Typed streaming `feed<str>` over back-to-back COBS messages
+    let m1: Vec<u8> = to_stdvec_cobs("hello")?
+    let m2: Vec<u8> = to_stdvec_cobs("world")?
+    let stream: Vec<u8> = concat2(m1.view_of(), m2.view_of())
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(64u64)
+    let w: [u8] = stream.view_of()
+    match acc.feed<str>(w) {
+        .Value { value, consumed } => {
+            assert value == "hello"
+            w = w[consumed..w.len()]
+        },
+        _ => assert false,
+    }
+    match acc.feed<str>(w) {
+        .Value { value, consumed } => {
+            assert value == "world"
+            assert consumed == w.len()
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 (IEEE & Castagnoli) and Official Framing Envelopes
+// ---------------------------------------------------------------------------
+
+test "crc32: IEEE and Castagnoli standard check values, incremental updates, and bit oracle" {
+    assert crc32_ieee(b"") == 0u32
+    assert crc32_ieee(b"123456789") == 0xCBF4_3926u32
+    assert crc32_ieee(b"The quick brown fox jumps over the lazy dog") == 0x414F_A339u32
+
+    assert crc32c(b"") == 0u32
+    assert crc32c(b"123456789") == 0xE306_9283u32
+    assert crc32c(b"The quick brown fox jumps over the lazy dog") == 0x2262_0404u32
+
+    // Verify slicing-by-4 `crc32c` against bitwise oracle at every length 0..=48 and split
+    let sample: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for i in 0u64..48u64 { sample.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8()) }
+    for n in 0u64..=48u64 {
+        let sub: [u8] = sample.view_of()[0u64..n]
+        let oracle: u32 = crc32c_bitwise_oracle(0u32, sub)
+        assert crc32c(sub) == oracle
+        let split: u64 = n / 2u64
+        let inc: u32 = crc32c_update(crc32c(sub[0u64..split]), sub[split..n])
+        assert inc == oracle
+        let inc_ieee: u32 = crc32_ieee_update(crc32_ieee(sub[0u64..split]), sub[split..n])
+        assert inc_ieee == crc32_ieee(sub)
+    }
+}
+
+test "framing: raw, COBS, CRC32, COBS+CRC32 envelopes and single-bit corruption detection" {
+    // Postcard COBS doc examples
+    assert std.bytes.eq(to_stdvec_cobs(false)?.view_of(), b"\x01\x01\x00")
+    assert std.bytes.eq(to_stdvec_cobs(true)?.view_of(), b"\x02\x01\x00")
+    assert std.bytes.eq(to_stdvec_cobs("Hi!")?.view_of(), b"\x05\x03Hi!\x00")
+    assert from_bytes_cobs<str>(b"\x05\x03Hi!\x00")? == "Hi!"
+
+    // Multi-frame `take_from_bytes_cobs`
+    let f1: Vec<u8> = to_stdvec_cobs("Hi")?
+    let f2: Vec<u8> = to_stdvec_cobs("yo")?
+    let joined: Vec<u8> = concat2(f1.view_of(), f2.view_of())
+    let (s1, rem1) = take_from_bytes_cobs<str>(joined.view_of())?
+    assert s1 == "Hi"
+    let (s2, rem2) = take_from_bytes_cobs<str>(rem1)?
+    assert s2 == "yo" && rem2.len() == 0u64
+
+    // CRC32 (IEEE & Castagnoli) roundtrip + exhaustive 1-bit flip detection across EVERY bit!
+    let msg: (u32, str, i64) = (0xCAFE_BABEu32, "postcard-crc32", -999_999i64)
+    let f_ieee: Vec<u8> = to_stdvec_crc32(msg.clone())?
+    assert from_bytes_crc32<(u32, str, i64)>(f_ieee.view_of())? == msg
+
+    for byte_i in 0u64..f_ieee.len() {
+        for bit in 0u64..8u64 {
+            let bad: Vec<u8> = f_ieee.clone()
+            bad[byte_i] = bad[byte_i] ^ (1u8 << bit.to_u8())
+            let res = try from_bytes_crc32<(u32, str, i64)>(bad.view_of())
+            match res {
+                .Err(PostcardError.CrcMismatch { .. }) => {},
+                _ => assert false,
+            }
+        }
+    }
+
+    let f_crc32c: Vec<u8> = to_stdvec_crc32c(msg.clone())?
+    assert from_bytes_crc32c<(u32, str, i64)>(f_crc32c.view_of())? == msg
+    let bad_c: Vec<u8> = f_crc32c.clone()
+    bad_c[0u64] = bad_c[0u64] ^ 1u8
+    match try from_bytes_crc32c<(u32, str, i64)>(bad_c.view_of()) {
+        .Err(PostcardError.CrcMismatch { .. }) => {},
+        _ => assert false,
+    }
+
+    // COBS + CRC32 roundtrip, streaming, and 1-bit flip detection
+    let f_cc: Vec<u8> = to_stdvec_cobs_crc32(msg.clone())?
+    assert f_cc[f_cc.len() - 1u64] == 0u8
+    assert from_bytes_cobs_crc32<(u32, str, i64)>(f_cc.view_of())? == msg
+
+    let cc_pair: Vec<u8> = concat2(f_cc.view_of(), to_stdvec_cobs_crc32(42u32)?.view_of())
+    let (v_first, cc_rem) = take_from_bytes_cobs_crc32<(u32, str, i64)>(cc_pair.view_of())?
+    assert v_first == msg
+    let (v_second, cc_end) = take_from_bytes_cobs_crc32<u32>(cc_rem)?
+    assert v_second == 42u32 && cc_end.len() == 0u64
+
+    // Flip every single bit in COBS+CRC32 frame -> must NEVER falsely succeed!
+    for byte_i in 0u64..f_cc.len() {
+        for bit in 0u64..8u64 {
+            let bad: Vec<u8> = f_cc.clone()
+            bad[byte_i] = bad[byte_i] ^ (1u8 << bit.to_u8())
+            let res = try from_bytes_cobs_crc32<(u32, str, i64)>(bad.view_of())
+            assert res.is_err()
+        }
+    }
+
+    // Streaming `CobsAccumulator.feed_crc32`
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(128u64)
+    match acc.feed_crc32<(u32, str, i64)>(f_cc.view_of(), .Ieee) {
+        .Value { value, consumed } => assert value == msg && consumed == f_cc.len(),
+        _ => assert false,
+    }
+
+    // Truncated CRC32 (< 4 bytes) fails UnexpectedEof
+    assert (try from_bytes_crc32<u8>(b"\x01\x02\x03")) == .Err(PostcardError.UnexpectedEof { at: 3u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for COBS & CRC32
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cobs_and_crc(
+    payload: [u8],
+    mut work: [u8],
+    mut acc: CobsAccumulator,
+) -> bool fails { PostcardError } {
+    // 1. Zero-alloc COBS encode into stack/caller slice with sentinel
+    let enc_len: u64 = cobs_encode_into_with_sentinel(payload, mut work)?
+    // 2. Zero-alloc CRC32 (IEEE & Castagnoli)
+    let c_ieee: u32 = crc32_ieee(payload)
+    let c_cast: u32 = crc32c(payload)
+    // 3. Feed COBS frame chunk-by-chunk into pre-allocated CobsAccumulator (0 heap allocs!)
+    let half: u64 = enc_len / 2u64
+    let r1: CobsFeedRaw = acc.feed_raw(work[0u64..half])
+    if r1 != .Consumed { return false }
+    let ok_acc: bool = match acc.feed_raw(work[half..enc_len]) {
+        .Ready { frame_len, consumed } => {
+            consumed == enc_len - half && std.bytes.eq(acc.frame_bytes(frame_len), payload)
+        },
+        _ => false,
+    }
+    if !ok_acc { return false }
+    // 4. Zero-alloc in-place COBS decode directly on `work[0..enc_len - 1]`
+    let raw_len: u64 = enc_len - 1u64
+    let dec_len: u64 = cobs_decode_in_place(mut work[0u64..raw_len])?
+    std.bytes.eq(work[0u64..dec_len], payload) && c_ieee != 0u32 && c_cast != 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_in_place_envelope(mut cobs_crc_stream: [u8], want: u64) -> bool fails { PostcardError } {
+    let got: u64 = from_bytes_cobs_crc32_in_place<u64>(mut cobs_crc_stream)?
+    got == want
+}
+
+test "budget: cobs_encode_into, cobs_decode_in_place, CobsAccumulator, CRC32, and in-place envelope allocate 0 bytes" {
+    let payload: [u8; 12] = [0x00u8, 0x11u8, 0x00u8, 0x22u8, 0x33u8, 0x00u8, 0xFFu8, 0x01u8, 0x02u8, 0x00u8, 0x44u8, 0x00u8]
+    let work: [u8; 32] = [0u8; 32]
+    let acc: CobsAccumulator = CobsAccumulator.with_capacity(64u64)
+    assert zero_alloc_cobs_and_crc(payload, mut work, mut acc)?
+
+    let frame: Vec<u8> = to_stdvec_cobs_crc32(0x1234_5678_9ABC_DEF0u64)?
+    let fm: [u8] = frame.slice_mut(0u64, frame.len())
+    assert zero_alloc_in_place_envelope(mut fm, 0x1234_5678_9ABC_DEF0u64)?
+}
+
+test "api: SizeCounter, to_slice, from_bytes_exact, closure helpers, and take_from_bytes_cobs_in_place" {
+    let sc: SizeCounter = SizeCounter.new()
+    sc.add_bool()
+    sc.add_u16(300u16)
+    sc.add_i32(-65i32)
+    sc.add_f64()
+    sc.add_str("abc")
+    let raw: Vec<u8> = to_stdvec_with { mut ser =>
+        ser.write_bool(true)
+        ser.write_u16(300u16)
+        ser.write_i32(-65i32)
+        ser.write_f64(1.5)
+        ser.write_str("abc")
+    }
+    assert raw.len() == sc.total()
+
+    let dst: [u8; 8] = [0u8; 8]
+    let n: u64 = to_slice(300u32, mut dst)?
+    assert n == 2u64 && dst[0u64] == 0xACu8 && dst[1u64] == 0x02u8
+    assert from_bytes_exact<u32>(dst[0u64..n])? == 300u32
+    assert (try from_bytes_exact<u32>(dst[0u64..3u64])) == .Err(PostcardError.TrailingBytes { remaining: 1u64 })
+
+    // Closure-based COBS + CRC32 helpers
+    let c_raw: Vec<u8> = to_stdvec_cobs_with { mut ser => ser.write_u32(999u32) }
+    assert from_bytes_cobs<u32>(c_raw.view_of())? == 999u32
+
+    let crc_raw: Vec<u8> = to_stdvec_crc32_fn(.Castagnoli) { mut ser => ser.write_u32(999u32) }
+    assert from_bytes_crc32c<u32>(crc_raw.view_of())? == 999u32
+
+    let cc_raw: Vec<u8> = to_stdvec_cobs_crc32_fn(.Ieee) { mut ser => ser.write_u32(999u32) }
+    assert from_bytes_cobs_crc32<u32>(cc_raw.view_of())? == 999u32
+
+    // `cobs_decode_into` and `take_from_bytes_cobs_in_place`
+    let dec_dst: [u8; 8] = [0u8; 8]
+    let dec_n: u64 = cobs_decode_into(c_raw.view_of(), mut dec_dst)?
+    assert from_bytes_exact<u32>(dec_dst[0u64..dec_n])? == 999u32
+
+    let stream: Vec<u8> = concat2(to_stdvec_cobs(11u32)?.view_of(), to_stdvec_cobs(22u32)?.view_of())
+    let slen: u64 = stream.len()
+    let sm: [u8] = stream.slice_mut(0u64, slen)
+    let (v1, c1) = take_from_bytes_cobs_in_place<u32>(mut sm)?
+    assert v1 == 11u32
+    let (v2, c2) = take_from_bytes_cobs_in_place<u32>(mut sm[c1..slen])?
+    assert v2 == 22u32 && c1 + c2 == slen
+}
