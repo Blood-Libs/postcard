@@ -1,5 +1,7 @@
 # `postcard` — Pure Blood Postcard Binary Wire Format
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/postcard.svg)](https://bloodpkg.org/pkg/blood-libs/postcard/)
+
 Independent, clean-room implementation of the **Postcard binary wire format**, **COBS framing &
 streaming accumulator**, **LEB128/ZigZag varints**, **CRC32 (IEEE & Castagnoli) envelopes**,
 **zero-copy `Deserializer`**, and **Postcard Schema (`SchemaType` + `DynamicValue` + v3/v2 key
