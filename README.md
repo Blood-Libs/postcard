@@ -1,5 +1,9 @@
 # `postcard` — Pure Blood Postcard Binary Wire Format
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/postcard@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Independent, clean-room implementation of the **Postcard binary wire format**, **COBS framing &
 streaming accumulator**, **LEB128/ZigZag varints**, **CRC32 (IEEE & Castagnoli) envelopes**,
 **zero-copy `Deserializer`**, and **Postcard Schema (`SchemaType` + `DynamicValue` + v3/v2 key
@@ -156,6 +160,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `serde` 1.0.228 using identical fixtures, identical FNV-1a 64-bit output checksums (`18286464359301068309`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 37-postcard Benchmark Workload (Postcard Wire Serialization + COBS Framing + Roundtrip Verification)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.112 ms/call | 0.181 ms/call | **Blood 1.62× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1660 KiB | 1912 KiB | -13% |
+| **Native ELF binary** (stripped release) | 168.4 KiB | 311.1 KiB | -46% |
+| **Release build time** (cold) | 1.4s | 3.7s | 2.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.230 ms/call | 0.248 ms/call | **Blood 1.08× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 49.6 KiB / **17.1 KiB** | 32.6 KiB / 12.9 KiB | +32% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 31.0 KiB / **13.9 KiB** | 25.3 KiB / 11.4 KiB | +21% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0` (0.92s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.62× faster natively** (`0.112 ms` vs `0.181 ms`) and **Blood is 1.08× faster in WASM32** (+21% `Oz` gz), with `0 unsafe`, `caps: []`, -46% native ELF, and -13% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
