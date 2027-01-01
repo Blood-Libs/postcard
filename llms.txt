@@ -1,0 +1,28 @@
+# postcard (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Postcard binary wire format, ZigZag LEB128 varints, SWAR COBS framing, CRC32/CRC32C, and postcard-schema v2/v3
+
+- Version: v0.1.0
+- Package name: postcard
+- Install: `blood pkg add github:Blood-Libs/postcard@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/postcard
+- Docs: https://blood-libs.github.io/postcard/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.112 ms vs Rust 0.181 ms (1.62x Rust/Blood)
+- WASM32: Blood 0.230 ms vs Rust 0.248 ms
+- Native ELF: Blood 168.4 KiB vs Rust 311.1 KiB (-46%)
+- Peak RSS: Blood 1660 KiB vs Rust 1912 KiB (-13%)
+
+## Modules (7 source files, 5710 LOC, 126 pub fn)
+- `cobs.blood` (474 LOC, 13 pub fn, 3 pub types)
+- `error.blood` (43 LOC, 0 pub fn, 1 pub types)
+- `framing.blood` (741 LOC, 41 pub fn, 4 pub types)
+- `int128.blood` (321 LOC, 0 pub fn, 11 pub types)
+- `schema.blood` (1071 LOC, 12 pub fn, 11 pub types)
+- `varint.blood` (618 LOC, 60 pub fn, 8 pub types)
+- `wire.blood` (714 LOC, 0 pub fn, 4 pub types)
