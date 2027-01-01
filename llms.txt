@@ -26,3 +26,6 @@
 - `schema.blood` (1071 LOC, 12 pub fn, 11 pub types)
 - `varint.blood` (618 LOC, 60 pub fn, 8 pub types)
 - `wire.blood` (714 LOC, 0 pub fn, 4 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
